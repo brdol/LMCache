@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Mapping, Sequence
 import threading
 
 if TYPE_CHECKING:
@@ -359,6 +359,51 @@ class L2AdapterInterface(ABC):
     def register_listener(self, listener: L2AdapterListener) -> None:
         """Register a listener to receive L2 adapter events."""
         self._listeners.append(listener)
+
+    def supports_direct_read(self) -> bool:
+        """Whether this adapter can currently serve GPU direct reads.
+
+        The default is ``False``. An adapter that returns ``True`` must also
+        implement :meth:`filter_direct_readable`.
+        """
+        return False
+
+    def filter_direct_readable(
+        self,
+        keys: "Sequence[ObjectKey]",
+        group_layout_descs: "Mapping[int, MemoryLayoutDesc]",
+    ) -> "list[ObjectKey]":
+        """Return the subset of ``keys`` eligible for a direct read.
+
+        Args:
+            keys: Candidate keys owned by this adapter.
+            group_layout_descs: Object-group layouts used to derive the
+                expected file size.
+
+        Returns:
+            Keys that passed the adapter's capability/size/alignment check.
+            The base implementation returns an empty list.
+        """
+        return []
+
+    def direct_read(
+        self,
+        requests: "Sequence[tuple[ObjectKey, int, int, int]]",
+    ) -> int:
+        """Read objects directly into registered device memory.
+
+        Args:
+            requests: ``(key, device_base, device_offset, size)`` tuples.
+
+        Returns:
+            Bytes read successfully.
+
+        Raises:
+            NotImplementedError: This adapter has no direct-read path.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement direct_read"
+        )
 
     def set_backend_identity(self, name: str, shared: bool = False) -> None:
         """Set the identity used to tag this adapter's cache events.

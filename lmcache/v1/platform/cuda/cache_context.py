@@ -40,6 +40,8 @@ from lmcache.v1.platform.base.cache_context import BaseCacheContext
 
 logger = init_logger(__name__)
 
+_ALIGNMENT = 4096
+
 
 def unwrap_kv_cache_tensors(kv_caches: KVCache) -> list[torch.Tensor]:
     unwrapped_tensors = []
@@ -339,6 +341,92 @@ class _TempGPUBuffer:
         )
 
 
+class _DirectReadBanks:
+    """Two banks of ``max_batch_size`` object-group slots for direct reads.
+
+    Each bank is a flat uint8 GPU allocation. A slot holds one chunk's object
+    groups laid out at 4 KiB-aligned offsets, matching the file size of each
+    ``ObjectKey``. The context owns the allocation and registration tokens;
+    the L2 adapter only receives base pointers and offsets.
+    """
+
+    def __init__(
+        self,
+        temp_buffer: _TempGPUBuffer,
+        num_object_groups: int,
+        device: torch.device,
+    ) -> None:
+        self._device = device
+        self._max_batch = temp_buffer.max_batch_size
+        self._group_sizes: list[int] = []
+        self._group_offsets: list[int] = []
+        offset = 0
+        for gid in range(num_object_groups):
+            size = temp_buffer.get_temp_object_group_buffer(0, gid).numel()
+            aligned = (size + _ALIGNMENT - 1) & ~(_ALIGNMENT - 1)
+            self._group_offsets.append(offset)
+            self._group_sizes.append(size)
+            offset += aligned
+        self._slot_size = offset
+        self._bank_size = self._slot_size * self._max_batch
+        self._banks: list[torch.Tensor] = []
+        self._raw: list[torch.Tensor] = []
+        self._events: list[torch.Event] = []
+        self._tokens: list[object] = []
+
+    @property
+    def bank_count(self) -> int:
+        return len(self._banks)
+
+    @property
+    def group_sizes(self) -> list[int]:
+        return list(self._group_sizes)
+
+    @property
+    def slot_size(self) -> int:
+        return self._slot_size
+
+    def bank_size(self, bank: int) -> int:
+        return self._banks[bank].numel()
+
+    def allocate(self, count: int) -> None:
+        """Allocate ``count`` aligned banks (no registration)."""
+        for _ in range(count):
+            raw = torch.empty(
+                self._bank_size + _ALIGNMENT, dtype=torch.uint8, device=self._device
+            )
+            pad = (-raw.data_ptr()) % _ALIGNMENT
+            bank = raw[pad : pad + self._bank_size]
+            self._raw.append(raw)
+            self._banks.append(bank)
+            self._events.append(torch_dev.Event())
+
+    def bank_base(self, bank: int) -> int:
+        return self._banks[bank].data_ptr()
+
+    def group_offset(self, slot: int, gid: int) -> int:
+        return slot * self._slot_size + self._group_offsets[gid]
+
+    def group_buffer(self, bank: int, slot: int, gid: int) -> torch.Tensor:
+        start = self.group_offset(slot, gid)
+        return self._banks[bank][start : start + self._group_sizes[gid]]
+
+    def wait(self, bank: int) -> None:
+        event = self._events[bank]
+        if event.query():
+            return
+        event.synchronize()
+
+    def record(self, bank: int, stream: torch.Stream) -> None:
+        self._events[bank].record(stream)
+
+    def set_tokens(self, tokens: list[object]) -> None:
+        self._tokens = tokens
+
+    def tokens(self) -> list[object]:
+        return self._tokens
+
+
 class GPUCacheContext(BaseCacheContext):
     """
     Manages the shape and pointers to vLLM GPU KV cache tensors.
@@ -442,6 +530,7 @@ class GPUCacheContext(BaseCacheContext):
             device=self.device_,
             max_batch_size=4,
         )
+        self._direct_banks: _DirectReadBanks | None = None
 
         # GPU streams
         self.cuda_stream_ = torch_dev.Stream(device=self.device_)
@@ -458,13 +547,19 @@ class GPUCacheContext(BaseCacheContext):
             self.cuda_stream_.cuda_stream, self.device_.index
         )
 
-        # Extra initialization
-        self.cupy_stream_.launch_host_func(
-            lambda logger: logger.info(
-                "Initialized cuda stream on device %s", str(self.device_)
-            ),
-            logger,
-        )
+        # Extra initialization. HIP's cupy backend does not implement
+        # launch_host_func; the callback only logs, so skip it there.
+        try:
+            self.cupy_stream_.launch_host_func(
+                lambda logger: logger.info(
+                    "Initialized cuda stream on device %s", str(self.device_)
+                ),
+                logger,
+            )
+        except RuntimeError as exc:
+            if "not supported on HIP" not in str(exc):
+                raise
+            logger.debug("cupy launch_host_func unavailable on HIP; skipped")
 
     def close(self) -> None:
         """Drain the context stream, deregister the GDS staging buffer and
@@ -479,6 +574,7 @@ class GPUCacheContext(BaseCacheContext):
         right after this call.
         """
         self.cuda_stream_.synchronize()
+        self._release_direct_banks()
         with torch_dev.stream(self.cuda_stream_):
             get_gds_context().deregister_gpu_buffer(self._temp_buffer.buffer)
         self._close_kv_wrappers()
@@ -547,6 +643,112 @@ class GPUCacheContext(BaseCacheContext):
         return self._temp_buffer.get_temp_object_group_buffer(
             batch_idx, object_group_idx
         )
+
+    # -- Direct read ---------------------------------------------------
+
+    def enable_direct_read(self, storage_manager: object) -> bool:
+        """Allocate two banks and register them with direct-capable adapters.
+
+        Args:
+            storage_manager: Storage manager exposing
+                ``direct_read_available`` / ``register_direct_bank``.
+
+        Returns:
+            True when the banks are allocated and registered.
+        """
+        if self._direct_banks is not None:
+            return True
+        if not getattr(storage_manager, "direct_read_available", False):
+            return False
+        banks = _DirectReadBanks(
+            self._temp_buffer,
+            self.kv_layer_groups_manager_.num_object_groups,
+            self.device_,
+        )
+        try:
+            banks.allocate(2)
+            tokens: list[object] = []
+            for bank_idx in range(banks.bank_count):
+                register = getattr(storage_manager, "register_direct_bank")
+                registrations = register(
+                    banks.bank_base(bank_idx), banks.bank_size(bank_idx)
+                )
+                tokens.extend(registrations)
+                # Publish incrementally so a later registration failure can
+                # roll back the banks already registered.
+                banks.set_tokens(tokens)
+        except Exception:
+            logger.warning(
+                "Direct-read bank allocation/registration failed; "
+                "falling back to host transfer",
+                exc_info=True,
+            )
+            self._release_direct_banks(banks)
+            return False
+        self._direct_banks = banks
+        logger.info(
+            "Direct-read banks enabled: %d banks x %d slots, slot=%d bytes",
+            banks.bank_count,
+            self.max_batch_size,
+            banks.slot_size,
+        )
+        return True
+
+    @property
+    def direct_read_active(self) -> bool:
+        """Whether direct-read banks are registered for this context."""
+        return self._direct_banks is not None
+
+    def direct_group_buffer(
+        self, bank: int, slot: int, object_group_id: int
+    ) -> torch.Tensor | None:
+        """Return the bank slot view for one object group."""
+        if self._direct_banks is None:
+            return None
+        return self._direct_banks.group_buffer(bank, slot, object_group_id)
+
+    def direct_bank_base(self, bank: int) -> int:
+        """Return the registered base pointer of ``bank``."""
+        if self._direct_banks is None:
+            raise ValueError("direct read is not active")
+        return self._direct_banks.bank_base(bank)
+
+    def direct_group_offset(self, slot: int, object_group_id: int) -> int:
+        """Return the byte offset of an object group inside a bank slot."""
+        if self._direct_banks is None:
+            raise ValueError("direct read is not active")
+        return self._direct_banks.group_offset(slot, object_group_id)
+
+    def direct_group_size(self, object_group_id: int) -> int:
+        """Return the expected file size of one object group."""
+        if self._direct_banks is None:
+            raise ValueError("direct read is not active")
+        return self._direct_banks.group_sizes[object_group_id]
+
+    def wait_direct_bank(self, bank: int) -> None:
+        """Wait until the previous scatter that consumed ``bank`` is done."""
+        if self._direct_banks is None:
+            raise ValueError("direct read is not active")
+        self._direct_banks.wait(bank)
+
+    def record_direct_bank(self, bank: int) -> None:
+        """Record the stream position after enqueueing a bank's scatter."""
+        if self._direct_banks is None:
+            raise ValueError("direct read is not active")
+        self._direct_banks.record(bank, self.cuda_stream_)
+
+    def _release_direct_banks(self, banks: _DirectReadBanks | None = None) -> None:
+        """Deregister and drop banks (idempotent)."""
+        target = banks if banks is not None else self._direct_banks
+        if target is None:
+            return
+        for token in target.tokens():
+            try:
+                token.close()  # type: ignore[attr-defined]
+            except Exception:
+                logger.warning("Direct-read bank deregister failed", exc_info=True)
+        if target is self._direct_banks:
+            self._direct_banks = None
 
     def get_kernel_group_shape_dtype(
         self,

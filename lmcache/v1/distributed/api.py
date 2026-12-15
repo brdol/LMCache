@@ -7,8 +7,9 @@ Could be implemented by native code in the future
 """
 
 # Standard
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, get_args
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal, Mapping, get_args
 import enum
 
 # Third Party
@@ -488,6 +489,60 @@ class PrefetchHandle:
     l2_orig_indices: tuple[int, ...] = ()
     """Original-key index of each key submitted to L2; maps the controller's
     local result bitmap back to original positions."""
+
+
+AdapterId = int
+
+
+@dataclass(frozen=True)
+class DirectReadPlan:
+    """Immutable per-request mapping of keys that will be read directly.
+
+    A key is present only when its L2 adapter has an active direct-read path
+    and the key passed the adapter's size/alignment check. Keys absent from
+    the plan are served through the normal L1 host path.
+    """
+
+    by_adapter: Mapping[AdapterId, frozenset[ObjectKey]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        frozen = {
+            adapter_id: frozenset(keys)
+            for adapter_id, keys in self.by_adapter.items()
+            if keys
+        }
+        object.__setattr__(self, "by_adapter", MappingProxyType(frozen))
+
+    def contains(self, key: ObjectKey) -> bool:
+        """Return whether ``key`` is served by any direct-read adapter."""
+        return any(key in keys for keys in self.by_adapter.values())
+
+    def adapter_for(self, key: ObjectKey) -> AdapterId | None:
+        """Return the adapter that owns ``key``, or ``None``."""
+        for adapter_id, keys in self.by_adapter.items():
+            if key in keys:
+                return adapter_id
+        return None
+
+    def keys(self) -> frozenset[ObjectKey]:
+        """Return the union of all direct-read keys."""
+        result: set[ObjectKey] = set()
+        for keys in self.by_adapter.values():
+            result.update(keys)
+        return frozenset(result)
+
+    def __bool__(self) -> bool:
+        return bool(self.by_adapter)
+
+
+@dataclass(frozen=True)
+class PrefetchCompletion:
+    """Final result of a prefetch request: retained bitmap plus direct plan."""
+
+    bitmap: "Bitmap"
+    direct_plan: DirectReadPlan | None = None
 
 
 def ipc_key_to_object_keys(

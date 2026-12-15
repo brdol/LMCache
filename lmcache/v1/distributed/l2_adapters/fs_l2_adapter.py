@@ -11,6 +11,7 @@ name encodes all key fields so it can be reversed on startup.
 from __future__ import annotations
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 import asyncio
@@ -255,8 +256,24 @@ class FSL2Adapter(L2AdapterInterface):
 
     _DELETE_CONCURRENCY = 64
 
-    def __init__(self, config: FSL2AdapterConfig):
-        super().__init__()
+    def __init__(
+        self,
+        config: FSL2AdapterConfig,
+        max_capacity_bytes: int = 0,
+        io_pool: Optional[ThreadPoolExecutor] = None,
+    ):
+        """Initialize the FS adapter.
+
+        Args:
+            config: Filesystem adapter configuration.
+            max_capacity_bytes: Optional aggregate byte capacity. ``0`` keeps
+                the historical "unbounded / no global eviction" behaviour.
+            io_pool: Optional executor used as the adapter event loop's default
+                executor (and therefore for all ``run_in_executor(None, ...)``
+                calls). The caller retains ownership and must shut it down
+                after :meth:`close`.
+        """
+        super().__init__(max_capacity_bytes=max_capacity_bytes)
         self._config = config
         base = config.base_path
         self._base_path = Path(base)
@@ -298,6 +315,10 @@ class FSL2Adapter(L2AdapterInterface):
 
         # Background asyncio event loop
         self._loop = asyncio.new_event_loop()
+        if io_pool is not None:
+            # Must be set before the loop thread starts: aiofiles and the
+            # O_DIRECT helpers use run_in_executor(None, ...).
+            self._loop.set_default_executor(io_pool)
         self._loop_thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._loop_thread.start()
 

@@ -131,6 +131,50 @@ class BaseCacheContext(ABC):
         ...
 
     # ------------------------------------------------------------------
+    # Optional direct-read API (GPU contexts override)
+    # ------------------------------------------------------------------
+
+    def enable_direct_read(self, storage_manager: object) -> bool:
+        """Allocate and register direct-read banks when supported.
+
+        Args:
+            storage_manager: The process storage manager, used to register
+                banks with L2 adapters.
+
+        Returns:
+            True when direct read is active. The base implementation returns
+            False (host-only contexts).
+        """
+        return False
+
+    @property
+    def direct_read_active(self) -> bool:
+        """Whether this context has usable direct-read banks."""
+        return False
+
+    def direct_group_buffer(
+        self, bank: int, slot: int, object_group_id: int
+    ) -> torch.Tensor | None:
+        """Return the flat uint8 destination for one object group."""
+        return None
+
+    def direct_bank_base(self, bank: int) -> int:
+        """Return the registered base pointer of a direct bank."""
+        raise ValueError("direct read is not active")
+
+    def direct_group_offset(self, slot: int, object_group_id: int) -> int:
+        """Return the byte offset of an object group inside a bank slot."""
+        raise ValueError("direct read is not active")
+
+    def wait_direct_bank(self, bank: int) -> None:
+        """Wait until prior GPU work on ``bank`` has finished."""
+        raise ValueError("direct read is not active")
+
+    def record_direct_bank(self, bank: int) -> None:
+        """Record completion of the GPU scatter that consumed ``bank``."""
+        raise ValueError("direct read is not active")
+
+    # ------------------------------------------------------------------
     # Concrete -- shared implementations
     # ------------------------------------------------------------------
 

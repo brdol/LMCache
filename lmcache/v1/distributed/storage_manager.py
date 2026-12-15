@@ -15,9 +15,11 @@ from lmcache.lmcache_native import Bitmap, PeriodicEventNotifier
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
+    DirectReadPlan,
     MemoryLayoutDesc,
     ModuleMemoryCapacity,
     ObjectKey,
+    PrefetchCompletion,
     PrefetchHandle,
     PrefetchMode,
     PrefetchRequestSpec,
@@ -705,13 +707,34 @@ class StorageManager:
             done, None if it's still in progress. Derive the prefix hit count
             via ``count_leading_ones``.
         """
+        result = self.query_prefetch_status_with_plan(handle)
+        return None if result is None else result[0]
+
+    def query_prefetch_status_with_plan(
+        self,
+        handle: PrefetchHandle,
+    ) -> tuple[Bitmap, DirectReadPlan | None] | None:
+        """Query the found-key bitmap together with the direct-read plan.
+
+        Args:
+            handle: The handle of the prefetch task.
+
+        Returns:
+            ``(bitmap, plan)`` when the prefetch is complete, ``None`` while
+            it is still running. ``plan`` is ``None`` when no key qualified
+            for a direct read.
+        """
         l2_r: Bitmap | None = None
+        completion: PrefetchCompletion | None = None
         if handle.prefetch_request_id != -1:
-            l2_r = self._prefetch_controller.query_prefetch_result(
-                handle.prefetch_request_id
+            completion = (
+                self._prefetch_controller.query_prefetch_result_with_plan(
+                    handle.prefetch_request_id
+                )
             )
-            if l2_r is None:
+            if completion is None:
                 return None
+            l2_r = completion.bitmap
 
         found = self._combine_found(handle, l2_r)
         # popcount (not count_leading_ones) so the log is accurate for
@@ -735,7 +758,9 @@ class StorageManager:
                 handle.external_request_id,
                 handle.prefetch_request_id,
             )
-        return found
+        return found, (
+            None if completion is None else completion.direct_plan
+        )
 
     def touch_l1_keys(self, keys: list[ObjectKey]):
         """
@@ -1081,6 +1106,62 @@ class StorageManager:
             adapter.close()
             logger.info("Deleted L2 adapter %d", adapter_id)
             self._publish_capacity_changed()
+
+    @property
+    def direct_read_available(self) -> bool:
+        """Whether at least one L2 adapter has an active direct-read path."""
+        return any(
+            adapter.supports_direct_read()
+            for _adapter_id, _desc, adapter in self._snapshot_adapters()
+        )
+
+    def register_direct_bank(
+        self, base_ptr: int, size: int
+    ) -> list[object]:
+        """Register a GPU bank with the first direct-capable adapter.
+
+        Args:
+            base_ptr: Device base address, 4 KiB aligned.
+            size: Bank size in bytes.
+
+        Returns:
+            A one-element list with the registration token. The caller must
+            close the token before releasing the bank.
+
+        Raises:
+            RuntimeError: If no adapter accepted the registration.
+        """
+        for _adapter_id, _desc, adapter in self._snapshot_adapters():
+            if adapter.supports_direct_read():
+                # hipFile buffer registration is process-global, so one
+                # adapter registers it and any direct-capable adapter can
+                # DMA into it.
+                return [adapter.register_direct_bank(base_ptr, size)]
+        raise RuntimeError("no direct-read capable L2 adapter")
+
+    def direct_read(
+        self,
+        adapter_id: int,
+        requests: list[tuple[ObjectKey, int, int, int]],
+    ) -> int:
+        """Read objects directly into registered device memory.
+
+        Args:
+            adapter_id: Adapter that owns the keys.
+            requests: ``(key, device_base, device_offset, size)`` tuples.
+
+        Returns:
+            Bytes read successfully.
+
+        Raises:
+            ValueError: If the adapter does not exist.
+            RuntimeError: If the adapter has no active direct path.
+        """
+        with self._adapters_lock:
+            adapter = self._l2_adapters.get(adapter_id)
+        if adapter is None:
+            raise ValueError(f"No L2 adapter with id {adapter_id}")
+        return adapter.direct_read(requests)
 
     def l2_adapters(self) -> list[tuple[AdapterDescriptor, L2AdapterInterface]]:
         """Return all active L2 adapters paired with descriptors, in

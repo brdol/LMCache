@@ -2,6 +2,8 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
+from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any, Generator, Sequence
@@ -643,6 +645,117 @@ def transfer_kv_per_object_group(
                 )
 
 
+def transfer_staged_object_group(
+    cache_context: BaseCacheContext,
+    block_ids_gpu: list[torch.Tensor],
+    object_group_id: int,
+    start_object_idx: int,
+    num_objects: int,
+    batch_size: int,
+    skip_first_n_tokens: int,
+    transfer_key: str,
+    bank: int,
+) -> None:
+    """Scatter one batch of already-staged object groups from a direct bank.
+
+    Unlike :func:`transfer_kv_per_object_group`, this function never touches
+    ``MemoryObj`` or the host temp buffer. The caller has already filled slots
+    ``0..num_objects-1`` of ``bank`` (direct read or H2D) and this call only
+    enqueues the paged scatter. It is used by the XDS direct/mixed path.
+
+    Args:
+        cache_context: GPU context owning the direct banks.
+        block_ids_gpu: GPU block IDs indexed by LMCache kernel-group index.
+        object_group_id: Object group being scattered.
+        start_object_idx: Absolute chunk index of the first object in this
+            batch (not relative to the retrieve window).
+        num_objects: Number of chunks in this batch (``<= batch_size``).
+        batch_size: Direct-bank slot count.
+        skip_first_n_tokens: Tokens to skip at the start of the retrieve
+            range (APC-shared prefix protection).
+        transfer_key: Identity of this retrieve operation (for parity with the
+            host transfer; unused by the kernel).
+        bank: Direct bank index.
+    """
+    if num_objects <= 0:
+        return
+    if num_objects > batch_size:
+        raise ValueError(
+            f"num_objects {num_objects} exceeds batch_size {batch_size}"
+        )
+    lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
+    kv_groups_manager = cache_context.kv_layer_groups_manager
+    object_group = kv_groups_manager.object_groups[object_group_id]
+    kernel_group_ids = object_group.kernel_group_indices
+
+    batch_start_token = start_object_idx * lmcache_chunk_size
+    batch_end_token = batch_start_token + num_objects * lmcache_chunk_size
+    effective_start = max(batch_start_token, skip_first_n_tokens)
+    if effective_start >= batch_end_token:
+        return
+    skip_tokens_in_chunk = effective_start - batch_start_token
+
+    for kernel_group_id in kernel_group_ids:
+        blocks_per_chunk = cache_context.calculate_num_blocks(
+            lmcache_chunk_size, kernel_group_id
+        )
+        tokens_per_window = min(
+            lmcache_chunk_size,
+            kv_groups_manager.get_subchunk_sw_size_tokens(kernel_group_id),
+        )
+        blocks_per_window = cache_context.calculate_num_blocks(
+            tokens_per_window, kernel_group_id
+        )
+        start_block_pos = start_object_idx * blocks_per_window
+        end_block_pos = start_block_pos + num_objects * blocks_per_window
+        block_ids_curr_batch = block_ids_gpu[kernel_group_id][
+            start_block_pos:end_block_pos
+        ]
+        orig_skip_blocks = cache_context.calculate_num_blocks(
+            skip_tokens_in_chunk, kernel_group_id
+        )
+        recalculated_skip_blocks = _recalculate_blocks_to_skip(
+            blocks_per_chunk,
+            blocks_per_window,
+            orig_skip_blocks,
+        )
+        # The kernel consumes one buffer per *kernel* group, while the direct
+        # bank stores one file per *object* group. Resolve the kernel group's
+        # byte offset inside the object-group layout once (the host path gets
+        # this for free by passing get_temp_kernel_group_buffer directly).
+        object_group_probe = cache_context.get_temp_object_group_buffer(
+            0, object_group_id
+        )
+        kernel_group_probe = cache_context.get_temp_kernel_group_buffer(
+            0, kernel_group_id
+        )
+        kernel_group_offset = (
+            kernel_group_probe.data_ptr() - object_group_probe.data_ptr()
+        )
+        tmp_gpu_buffers_batched = []
+        for slot in range(num_objects):
+            buffer = cache_context.direct_group_buffer(
+                bank, slot, object_group_id
+            )
+            if buffer is None:
+                raise RuntimeError("direct read bank is not active")
+            tmp_gpu_buffers_batched.append(
+                buffer.data_ptr() + kernel_group_offset
+            )
+        device_ops.multi_layer_block_kv_transfer(
+            cache_context.get_kernel_group_kv_pointers(kernel_group_id),
+            tmp_gpu_buffers_batched,
+            block_ids_curr_batch,
+            cache_context.device,
+            lmcache_native.TransferDirection.H2D,
+            cache_context.get_shape_desc(kernel_group_id),
+            cache_context.get_slots_per_chunk_in_sw(kernel_group_id),
+            cache_context.get_engine_kv_format(kernel_group_id),
+            recalculated_skip_blocks,
+        )
+    cache_context.record_direct_bank(bank)
+
+
 @dataclass
 class ContextEntry:
     """Registered cache context metadata for a single worker instance.
@@ -972,6 +1085,15 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             separate_object_groups=self._ctx.separate_object_groups,
             full_sw_kv=self._ctx.full_sw_kv,
         )
+        try:
+            cache_context.enable_direct_read(self._ctx.storage_manager)
+        except Exception:
+            logger.warning(
+                "Failed to enable direct read for GPU ID %d; "
+                "continuing with host transfer",
+                instance_id,
+                exc_info=True,
+            )
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
         event_backend = get_event_ipc_backend(cache_context.device)
@@ -1441,7 +1563,16 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                 if g not in skipped_groups
             )
 
+            session = self._ctx.session_manager.get(key.request_id)
+            direct_plan = (
+                session.extras.get("xds_direct_plan") if session is not None else None
+            )
+            direct_active = bool(
+                direct_plan and cache_context.direct_read_active
+            )
+
             prefetched_keys: list[ObjectKey] = []
+            retrieved_keys: list[ObjectKey] = []
             total_bytes = 0
             retrieve_succeeded = True
             try:
@@ -1450,37 +1581,145 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                         continue
                     skip = group_skips[obj_group_id]
                     in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                    with self._ctx.storage_manager.read_prefetched_results(
-                        in_window_keys
-                    ) as window_objs:
-                        if not window_objs or len(window_objs) != len(in_window_keys):
+
+                    direct_keys = (
+                        [k for k in in_window_keys if direct_plan.contains(k)]
+                        if direct_active
+                        else []
+                    )
+                    if not direct_keys:
+                        # Unchanged host-only path.
+                        with self._ctx.storage_manager.read_prefetched_results(
+                            in_window_keys
+                        ) as window_objs:
+                            if not window_objs or len(window_objs) != len(
+                                in_window_keys
+                            ):
+                                logger.error(
+                                    "Some keys not found during retrieve!"
+                                )
+                                retrieve_succeeded = False
+                                break
+
+                            total_bytes += sum(
+                                mo.get_size() for mo in window_objs
+                            )
+
+                            # None-pad the skipped prefix to full length so the
+                            # transfer's ``num_objects_to_skip`` and block-id
+                            # slicing line up unchanged; the None entries are
+                            # never read.
+                            memory_objs: list[MemoryObj | None] = [
+                                None
+                            ] * skip + list(window_objs)
+
+                            transfer_kv_per_object_group(
+                                cache_context,
+                                block_ids_per_group_gpu,
+                                memory_objs,
+                                object_group_id=obj_group_id,
+                                batch_size=cache_context.max_batch_size,
+                                skip_first_n_tokens=skip_first_n_tokens,
+                                direction=lmcache_native.TransferDirection.H2D,
+                                transfer_key=transfer_key,
+                            )
+                            prefetched_keys.extend(in_window_keys)
+                            retrieved_keys.extend(in_window_keys)
+                        continue
+
+                    # Mixed host/direct object group. Host keys still come from
+                    # L1; direct keys are read into bank slots. Both land in the
+                    # same slot layout before the paged scatter.
+                    direct_set = set(direct_keys)
+                    host_keys = [k for k in in_window_keys if k not in direct_set]
+                    context = (
+                        self._ctx.storage_manager.read_prefetched_results(
+                            host_keys
+                        )
+                        if host_keys
+                        else nullcontext(None)
+                    )
+                    with context as host_objs:
+                        if host_keys and (
+                            not host_objs or len(host_objs) != len(host_keys)
+                        ):
                             logger.error("Some keys not found during retrieve!")
                             retrieve_succeeded = False
                             break
-
-                        total_bytes += sum(mo.get_size() for mo in window_objs)
-
-                        # None-pad the skipped prefix to full length so the
-                        # transfer's ``num_objects_to_skip`` and block-id slicing
-                        # line up unchanged; the None entries are never read.
-                        memory_objs: list[MemoryObj | None] = [None] * skip + list(
-                            window_objs
+                        host_map = (
+                            dict(zip(host_keys, host_objs, strict=True))
+                            if host_keys
+                            else {}
                         )
+                        batch_size = cache_context.max_batch_size
+                        for batch_no, batch_start in enumerate(
+                            range(0, len(in_window_keys), batch_size)
+                        ):
+                            batch_keys = in_window_keys[
+                                batch_start : batch_start + batch_size
+                            ]
+                            bank = batch_no % 2
+                            cache_context.wait_direct_bank(bank)
+                            requests: dict[
+                                int, list[tuple[ObjectKey, int, int, int]]
+                            ] = defaultdict(list)
+                            base = cache_context.direct_bank_base(bank)
+                            expected_direct = 0
+                            for slot, obj_key in enumerate(batch_keys):
+                                buffer = cache_context.direct_group_buffer(
+                                    bank, slot, obj_group_id
+                                )
+                                if buffer is None:
+                                    raise RuntimeError(
+                                        "direct read bank is not active"
+                                    )
+                                if obj_key in direct_set:
+                                    adapter_id = direct_plan.adapter_for(obj_key)
+                                    if adapter_id is None:
+                                        raise RuntimeError(
+                                            "direct key has no adapter"
+                                        )
+                                    offset = cache_context.direct_group_offset(
+                                        slot, obj_group_id
+                                    )
+                                    size = buffer.numel()
+                                    requests[adapter_id].append(
+                                        (obj_key, base, offset, size)
+                                    )
+                                    expected_direct += size
+                                    total_bytes += size
+                                else:
+                                    memory_obj = host_map[obj_key]
+                                    lmcache_memcpy_async_h2d(memory_obj, buffer)
+                                    total_bytes += memory_obj.get_size()
 
-                        transfer_kv_per_object_group(
-                            cache_context,
-                            block_ids_per_group_gpu,
-                            memory_objs,
-                            object_group_id=obj_group_id,
-                            batch_size=cache_context.max_batch_size,
-                            skip_first_n_tokens=skip_first_n_tokens,
-                            direction=lmcache_native.TransferDirection.H2D,
-                            transfer_key=transfer_key,
-                        )
-                        # Extend only after the copy is enqueued: on exception,
-                        # read_prefetched_results releases this group's locks
-                        # itself, and a key must not be released twice.
-                        prefetched_keys.extend(in_window_keys)
+                            read_bytes = 0
+                            for adapter_id, adapter_requests in requests.items():
+                                read_bytes += self._ctx.storage_manager.direct_read(
+                                    adapter_id, adapter_requests
+                                )
+                            if read_bytes != expected_direct:
+                                raise RuntimeError(
+                                    f"direct read incomplete: {read_bytes}/"
+                                    f"{expected_direct} bytes"
+                                )
+
+                            transfer_staged_object_group(
+                                cache_context,
+                                block_ids_per_group_gpu,
+                                object_group_id=obj_group_id,
+                                start_object_idx=skip + batch_start,
+                                num_objects=len(batch_keys),
+                                batch_size=batch_size,
+                                skip_first_n_tokens=skip_first_n_tokens,
+                                transfer_key=transfer_key,
+                                bank=bank,
+                            )
+                            retrieved_keys.extend(batch_keys)
+                    # Release host read locks only after the whole group
+                    # succeeded; on an exception the context manager above
+                    # releases them itself.
+                    prefetched_keys.extend(host_keys)
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
@@ -1494,7 +1733,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                     )
                 num_tokens = (
                     num_chunks * self._ctx.chunk_size
-                    if len(prefetched_keys) == expected_retained
+                    if len(retrieved_keys) == expected_retained
                     else 0
                 )
                 self._ctx.event_bus.publish_on_stream(
@@ -1503,7 +1742,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                         event_type=EventType.MP_RETRIEVE_END,
                         session_id=key.request_id,
                         metadata={
-                            "retrieved_count": len(prefetched_keys),
+                            "retrieved_count": len(retrieved_keys),
                             "device": str(cache_context.device),
                             "engine_id": instance_id,
                             "model_name": model_name,

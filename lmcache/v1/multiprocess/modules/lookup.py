@@ -367,9 +367,17 @@ class LookupModule:
             )
             return 0
 
-        found = self._ctx.storage_manager.query_prefetch_status(job.handle)
-        if found is None:
+        status = self._ctx.storage_manager.query_prefetch_status_with_plan(
+            job.handle
+        )
+        if status is None:
             return None
+        found, direct_plan = status
+
+        # Publish before returning: the lookup response is the happens-before
+        # edge the retrieve handler relies on to see the same plan.
+        session = self._ctx.session_manager.get_or_create(job.request_id)
+        session.extras["xds_direct_plan"] = direct_plan
 
         stride = job.attn_desc.num_object_groups * job.world_size
         num_chunks = job.handle.total_requested_keys // stride
@@ -384,7 +392,6 @@ class LookupModule:
         # free_lookup_locks can reconstruct which keys the prefetch
         # read-locked (see ``unfold``: full-attention groups lock the whole
         # hit prefix, sliding-window groups only its in-window suffix).
-        session = self._ctx.session_manager.get_or_create(job.request_id)
         session.record_prefetch_result(
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
@@ -500,6 +507,10 @@ class LookupModule:
             key.request_id
         ).prefetch_locked_gids
         obj_keys = resolve_prefetched_obj_keys(self._ctx, key, hit_chunks, locked_gids)
+        session = self._ctx.session_manager.get_or_create(key.request_id)
+        direct_plan = session.extras.get("xds_direct_plan")
+        if direct_plan:
+            obj_keys = [k for k in obj_keys if not direct_plan.contains(k)]
 
         if not obj_keys:
             return
@@ -539,6 +550,9 @@ class LookupModule:
 
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
         obj_keys = self._chunk_major_object_keys(session.lookup_ipc_key, chunk_hashes)
+        direct_plan = session.extras.get("xds_direct_plan")
+        if direct_plan:
+            obj_keys = [k for k in obj_keys if not direct_plan.contains(k)]
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
         #  and will be deleted after finish_read_prefetched, when we touch all keys,

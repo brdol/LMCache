@@ -118,7 +118,13 @@ class RocmProfile(BuildProfile):
                 "completion_recorder.cpp",
             ]
         )
-        define_macros = [("__HIP_PLATFORM_HCC__", "1"), ("USE_ROCM", "1")]
+        define_macros = [
+            ("__HIP_PLATFORM_HCC__", "1"),
+            ("USE_ROCM", "1"),
+            # Hygon's HIP compiler does not accept the CUDA PTX cache-op
+            # constraints used by ld_cs/st_cs; fall back to plain loads/stores.
+            ("LMCACHE_DISABLE_STREAMING_IO", "1"),
+        ]
         ext_modules = [
             cpp_extension.CppExtension(
                 "lmcache.cuda_ops",

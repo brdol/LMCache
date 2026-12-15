@@ -61,8 +61,10 @@ from lmcache.logging import init_logger
 from lmcache.v1.distributed.api import (
     DEFAULT_ATTN_WINDOW_DESC,
     AttnWindowDesc,
+    DirectReadPlan,
     MemoryLayoutDesc,
     ObjectKey,
+    PrefetchCompletion,
     PrefetchMode,
     PrefetchRequestSpec,
     TrimPolicy,
@@ -234,6 +236,10 @@ class InFlightPrefetchRequest:
     # Key indices found (and read-locked) in L1 when the request starts.
     l1_readlocks: Bitmap = field(default_factory=lambda: Bitmap(0))
 
+    # Keys served direct from L2 into GPU memory, over global key indices.
+    direct_bitmap: Bitmap = field(default_factory=lambda: Bitmap(0))
+    direct_plan: DirectReadPlan | None = None
+
     group_layout_descs: dict[int, MemoryLayoutDesc] = field(default_factory=dict)
     """Maps object_group_id to that group's layout (one ``MemoryLayoutDesc``
     describes a single group's MemoryObj). Covers every object group."""
@@ -329,7 +335,9 @@ class PrefetchController(StorageControllerInterface):
         # published instead of busy-polling QUERY_PREFETCH_STATUS.
         self._prefetch_results_lock = threading.Lock()
         self._prefetch_results_cv = threading.Condition(self._prefetch_results_lock)
-        self._completed_results: dict[PrefetchRequestId, Bitmap] = {}
+        self._completed_results: dict[
+            PrefetchRequestId, PrefetchCompletion
+        ] = {}
 
         # Map eventfds to adapter indices for quick lookup in poll.
         # Relies on the L2AdapterInterface contract that every adapter
@@ -462,23 +470,32 @@ class PrefetchController(StorageControllerInterface):
 
     def query_prefetch_result(self, request_id: PrefetchRequestId) -> Bitmap | None:
         """
-        Query the result of a prefetch request.
+        Query the retained-key bitmap of a completed prefetch request.
 
-        Thread-safe. Returns the retained-key bitmap if the request
-        has completed, None if still in progress. Each result can only
-        be retrieved once (subsequent calls return None).
+        Compatibility wrapper around :meth:`query_prefetch_result_with_plan`:
+        the direct-read plan is discarded.
 
         Args:
             request_id: The request ID from submit_prefetch_request.
 
         Returns:
-            Number of prefix hits, or None if not yet complete.
+            The retained-key bitmap, or None if still in progress / consumed.
+        """
+        completion = self.query_prefetch_result_with_plan(request_id)
+        return None if completion is None else completion.bitmap
 
-        Note:
-            This function will pop the completed lookup results as well.
-            Therefore, the caller need to make sure that never call
-            query_lookup_result after calling this function, otherwise it will
-            get None forever.
+    def query_prefetch_result_with_plan(
+        self, request_id: PrefetchRequestId
+    ) -> PrefetchCompletion | None:
+        """Query the completion record (bitmap and direct-read plan).
+
+        Thread-safe and exactly-once: the record is popped on the first call.
+
+        Args:
+            request_id: The request ID from submit_prefetch_request.
+
+        Returns:
+            The completion, or ``None`` if still in progress or consumed.
         """
         with self._prefetch_results_lock:
             result = self._completed_results.pop(request_id, None)
@@ -976,9 +993,49 @@ class PrefetchController(StorageControllerInterface):
         )
         trimmed_plan = trim_load_plan_with_mask(load_plan, retained)
 
+        # Split off keys the owning adapter can serve straight into GPU
+        # memory. They need neither an L1 buffer nor a load task; the plan is
+        # published with the completion so retrieve can route them.
+        if trimmed_plan and request.mode is PrefetchMode.LOOKUP:
+            direct_by_adapter: dict[int, frozenset[ObjectKey]] = {}
+            direct_bitmap = Bitmap(num_keys)
+            for adapter_idx, plan_bitmap in list(trimmed_plan.items()):
+                adapter = self._l2_adapters[adapter_idx]
+                if not adapter.supports_direct_read():
+                    continue
+                plan_indices = plan_bitmap.get_indices_list()
+                plan_keys = [request.keys[i] for i in plan_indices]
+                try:
+                    eligible = adapter.filter_direct_readable(
+                        plan_keys, request.group_layout_descs
+                    )
+                except Exception:
+                    logger.warning(
+                        "Direct-read eligibility check failed; using host path",
+                        exc_info=True,
+                    )
+                    continue
+                if not eligible:
+                    continue
+                eligible_set = set(eligible)
+                selected = [i for i in plan_indices if request.keys[i] in eligible_set]
+                for i in selected:
+                    direct_bitmap.set(i)
+                direct_by_adapter[adapter_idx] = frozenset(eligible)
+                remaining = plan_bitmap & (~direct_bitmap)
+                if remaining.popcount() == 0:
+                    del trimmed_plan[adapter_idx]
+                else:
+                    trimmed_plan[adapter_idx] = remaining
+
+            if direct_by_adapter:
+                request.direct_bitmap = direct_bitmap
+                request.direct_plan = DirectReadPlan(direct_by_adapter)
+
         if not trimmed_plan:
-            # Nothing to load from L2: finish releases all unneeded locks
-            # and reports the L1-only hit.
+            # Nothing to load from L2 (or everything is direct): finish
+            # releases all unneeded locks and reports the hit.
+            self._release_l2_locks(request, keep={})
             self._finish_request(request)
             return
 
@@ -1313,6 +1370,8 @@ class PrefetchController(StorageControllerInterface):
         # key count).  The plan bitmap maps local → global indices via
         # get_indices_list().
         result_bitmap = Bitmap(num_keys)
+        if request.direct_bitmap.popcount() > 0:
+            result_bitmap = result_bitmap | request.direct_bitmap
         for adapter_idx, plan_bitmap in request.load_plan.items():
             load_bitmap = request.load_results.get(adapter_idx)
             if load_bitmap is None:
@@ -1417,7 +1476,7 @@ class PrefetchController(StorageControllerInterface):
         if not request.hit_reported:
             self._report_lookup_hit(request, hit_length)
 
-        self._complete_request(request.request_id, retained)
+        self._complete_request(request.request_id, retained, request.direct_plan)
 
     # =========================================================================
     # Unlock helpers
@@ -1453,10 +1512,17 @@ class PrefetchController(StorageControllerInterface):
     # Completion and cleanup
     # =========================================================================
 
-    def _complete_request(self, request_id: PrefetchRequestId, result: Bitmap) -> None:
-        """Store the retained-key bitmap and remove from in-flight tracking."""
+    def _complete_request(
+        self,
+        request_id: PrefetchRequestId,
+        result: Bitmap,
+        direct_plan: DirectReadPlan | None = None,
+    ) -> None:
+        """Store the completion record and remove from in-flight tracking."""
         with self._prefetch_results_lock:
-            self._completed_results[request_id] = result
+            self._completed_results[request_id] = PrefetchCompletion(
+                bitmap=result, direct_plan=direct_plan
+            )
             # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
             self._prefetch_results_cv.notify_all()
         removed = self._in_flight_requests.pop(request_id, None)

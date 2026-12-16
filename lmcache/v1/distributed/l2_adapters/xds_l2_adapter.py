@@ -325,6 +325,8 @@ class XDSL2Adapter(FSL2Adapter):
         self._direct_timeouts = 0
         self._direct_banks: dict[int, int] = {}
         self._direct_lock = threading.Lock()
+        # Serializes the HyFile driver calls of the direct-read path.
+        self._hyfile_lock = threading.Lock()
         self._direct_inflight = threading.BoundedSemaphore(
             max(1, config.num_workers // 2)
         )
@@ -1118,13 +1120,26 @@ class XDSL2Adapter(FSL2Adapter):
             try:
                 if hyfile is None:
                     raise RuntimeError("HyFile driver is not open")
-                handle = hyfile.handle_register(path)
-                try:
-                    read = hyfile.read(
-                        handle, base, size, file_offset=0, device_offset=offset
-                    )
-                finally:
-                    hyfile.handle_deregister(handle)
+                # Serialize the whole driver-visible sequence. LMCache 0.4.2
+                # (commit deef44af) found hipfile DMA calls to be unsafe under
+                # concurrency and fixed it with a class-level lock around
+                # open/register/io/close. The 2026-12-16 host30 runs show the
+                # same symptom on the read side: identical direct-read request
+                # tuples (keys, offsets, sizes, bank, slot) and identical L2
+                # bytes, yet three different wrong answers. Probe A/B: keep the
+                # lock to see whether the divergence disappears.
+                with self._hyfile_lock:
+                    handle = hyfile.handle_register(path)
+                    try:
+                        read = hyfile.read(
+                            handle,
+                            base,
+                            size,
+                            file_offset=0,
+                            device_offset=offset,
+                        )
+                    finally:
+                        hyfile.handle_deregister(handle)
                 if read != size:
                     raise OSError(
                         f"direct short read {read}/{size} for {path}"

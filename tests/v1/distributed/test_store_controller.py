@@ -163,6 +163,13 @@ def make_descriptor(index: int) -> AdapterDescriptor:
     return AdapterDescriptor(index=index, config=config)
 
 
+class _HangingStoreAdapter(MockL2Adapter):
+    """Mock adapter whose store tasks never report completion."""
+
+    def pop_completed_store_tasks(self):  # type: ignore[override]
+        return {}
+
+
 # =============================================================================
 # StoreListener Tests
 # =============================================================================
@@ -332,6 +339,38 @@ class TestStoreControllerSingleAdapter:
 
         ctrl.stop()
         adapter.close()
+
+    def test_hung_store_does_not_block_other_adapters(self, l1_manager):
+        """A stuck L2 store must not stop stores to healthy adapters."""
+        hung = _HangingStoreAdapter(
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        )
+        healthy = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[hung, healthy],
+            adapter_descriptors=[make_descriptor(0), make_descriptor(1)],
+            policy=DefaultStorePolicy(),
+        )
+        ctrl.start()
+        try:
+            layout = make_layout()
+            keys = [make_object_key(i) for i in range(2)]
+            write_keys_to_l1(l1_manager, keys, layout)
+
+            ok = wait_for_condition(
+                lambda: all(healthy.debug_has_key(k) for k in keys),
+                timeout=5.0,
+            )
+            assert ok, "healthy adapter should complete while the other hangs"
+            assert all(hung.debug_has_key(k) for k in keys)
+            status = ctrl.report_status()
+            assert status["is_healthy"]
+            assert status["in_flight_task_count"] >= 1
+        finally:
+            ctrl.stop()
+            hung.close()
+            healthy.close()
 
     def test_l1_write_triggers_l2_store(self, l1_manager):
         """Writing to L1 should cause the object to appear in L2."""

@@ -1968,3 +1968,30 @@ class TestIsKeyEvictable:
         assert manager.is_key_evictable(key) is True
 
         manager.close()
+
+    def test_xds_pins_override_ttl_and_block_eviction(
+        self, basic_l1_config, basic_layout
+    ):
+        """Load/store lease pins keep an object protected even if TTL-based
+        eviction would otherwise consider it free."""
+        manager = L1Manager(basic_l1_config)
+        key = make_object_key(1)
+
+        manager.reserve_write([key], [False], basic_layout)
+        manager.pin_write([key])
+        # A write pin behaves like a non-expiring write lock.
+        assert manager.reserve_read([key])[key][0] != L1Error.SUCCESS
+        assert manager.is_key_evictable(key) is False
+        assert manager.delete([key], force=True)[key] == L1Error.KEY_IS_LOCKED
+
+        manager.unpin_write([key])
+        manager.finish_write([key])
+        manager.pin_read([key])
+        # Store pins allow readers but keep eviction blocked.
+        assert manager.reserve_read([key])[key][0] == L1Error.SUCCESS
+        manager.finish_read([key])
+        assert manager.is_key_evictable(key) is False
+        assert manager.delete([key], force=True)[key] == L1Error.KEY_IS_LOCKED
+        manager.unpin_read([key])
+        assert manager.is_key_evictable(key) is True
+        manager.close()

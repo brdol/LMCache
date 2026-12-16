@@ -9,22 +9,27 @@ mount and is exercised by the integration tests on the target host.
 # Standard
 from pathlib import Path
 import os
+import threading
 import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
     DirectReadPlan,
+    MemoryLayoutDesc,
     ObjectKey,
     PrefetchCompletion,
 )
+from lmcache.v1.distributed.l2_adapters import xds_l2_adapter as xds_mod
 from lmcache.v1.distributed.l2_adapters.xds_l2_adapter import (
     XDSL2Adapter,
     XDSL2AdapterConfig,
 )
+from lmcache.v1.distributed.storage_manager import StorageManager
 
 
 class _Buf:
@@ -233,6 +238,18 @@ class TestLookupLoadDelete:
         finally:
             adp.close()
 
+    def test_inactive_remote_direct_does_not_grow_size_cache(
+        self, tmp_path: Path
+    ) -> None:
+        adp = _adapter(tmp_path, mode="remote", use_index=False)
+        try:
+            key = _key()
+            _store(adp, [(key, b"x" * 12)])
+            assert _lookup(adp, [key]) == [True]
+            assert not adp._direct_sizes
+        finally:
+            adp.close()
+
 
 class TestScan:
     def test_eviction_listener_populates_index(self, tmp_path: Path) -> None:
@@ -276,6 +293,202 @@ class TestDirectReadPlan:
         plan = DirectReadPlan()
         assert not plan
         assert plan.adapter_for(_key()) is None
+
+    def test_filter_uses_packed_rank_capability(self, tmp_path: Path) -> None:
+        adp = _adapter(tmp_path)
+        try:
+            packed = ObjectKey.ComputeKVRank(2, 0, 2, 0)
+            key = ObjectKey(
+                chunk_hash=b"rankrank", model_name="m", kv_rank=packed
+            )
+            layout = MemoryLayoutDesc(
+                shapes=[torch.Size([4096])], dtypes=[torch.uint8]
+            )
+            adp._direct_read_active = True
+            adp._key_sizes[key] = 4096
+            adp.set_direct_rank_available("m", 2, packed, True)
+            assert adp.filter_direct_readable([key], {0: layout}) == [key]
+            adp.set_direct_rank_available("m", 2, packed, False)
+            assert adp.filter_direct_readable([key], {0: layout}) == []
+        finally:
+            adp.close()
+
+
+class TestDirectBankAdoption:
+    def test_second_adapter_adopts_without_reregistering_buffer(
+        self, tmp_path: Path
+    ) -> None:
+        class _FakeHyFile:
+            def __init__(self) -> None:
+                self.buffer_registers: list[tuple[int, int]] = []
+                self.buffer_deregisters: list[int] = []
+
+            def handle_register(self, path: Path) -> int:
+                return 7
+
+            def handle_deregister(self, handle: int) -> None:
+                return None
+
+            def read(self, *args: object, **kwargs: object) -> int:
+                return 4096
+
+            def buffer_register(self, base: int, size: int) -> None:
+                self.buffer_registers.append((base, size))
+
+            def buffer_deregister(self, base: int) -> None:
+                self.buffer_deregisters.append(base)
+
+            def driver_close(self) -> None:
+                return None
+
+        fake = _FakeHyFile()
+        first = _adapter(tmp_path)
+        second = _adapter(tmp_path)
+        base = 0x1000
+        try:
+            for adp in (first, second):
+                adp._direct_requested = True
+                adp._driver_ready = True
+                adp._hyfile = fake  # type: ignore[assignment]
+
+            owner = first.register_direct_bank(base, 4096)
+            adopted = second.adopt_direct_bank(base, 4096)
+            assert fake.buffer_registers == [(base, 4096)]
+            assert adopted.owns_buffer is False
+            assert first.direct_bank_available(base)
+            assert second.direct_bank_available(base)
+
+            owner.close()
+            assert fake.buffer_deregisters == [base]
+            adopted.close()
+            assert fake.buffer_deregisters == [base]
+        finally:
+            first.close()
+            second.close()
+
+    def test_shared_bank_quarantine_blocks_reuse(self, tmp_path: Path) -> None:
+        class _FakeHyFile:
+            def handle_register(self, path: Path) -> int:
+                return 7
+
+            def handle_deregister(self, handle: int) -> None:
+                return None
+
+            def read(self, *args: object, **kwargs: object) -> int:
+                return 4096
+
+            def buffer_register(self, base: int, size: int) -> None:
+                return None
+
+            def buffer_deregister(self, base: int) -> None:
+                return None
+
+            def driver_close(self) -> None:
+                return None
+
+        fake = _FakeHyFile()
+        first = _adapter(tmp_path)
+        second = _adapter(tmp_path)
+        base = 0x2000
+        try:
+            for adp in (first, second):
+                adp._direct_requested = True
+                adp._driver_ready = True
+                adp._hyfile = fake  # type: ignore[assignment]
+            first.register_direct_bank(base, 4096)
+            second.adopt_direct_bank(base, 4096)
+
+            manager = StorageManager.__new__(StorageManager)
+            manager._adapters_lock = threading.Lock()
+            manager._adapter_descriptors = {  # type: ignore[assignment]
+                0: None,
+                1: None,
+            }
+            manager._l2_adapters = {  # type: ignore[assignment]
+                0: first,
+                1: second,
+            }
+            assert manager.direct_bank_available(base)
+
+            with first._direct_lock:
+                first._quarantined_banks[base] = 1
+            assert not manager.direct_bank_available(base)
+
+            with first._direct_lock:
+                first._quarantined_banks.clear()
+            assert manager.direct_bank_available(base)
+        finally:
+            first.close()
+            second.close()
+
+
+class TestDirectTimeout:
+    def test_timeout_quarantines_bank_until_read_returns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeHyFile:
+            def __init__(self) -> None:
+                self.started = threading.Event()
+                self.release = threading.Event()
+
+            def handle_register(self, path: Path) -> int:
+                return 7
+
+            def handle_deregister(self, handle: int) -> None:
+                return None
+
+            def read(self, *args: object, **kwargs: object) -> int:
+                self.started.set()
+                self.release.wait(5.0)
+                return 4096
+
+        fake = _FakeHyFile()
+        adp = _adapter(tmp_path)
+        try:
+            adp._direct_read_active = True
+            adp._hyfile = fake  # type: ignore[assignment]
+            adp._direct_banks[0x1000] = 4096
+            monkeypatch.setattr(xds_mod, "_DIRECT_READ_TIMEOUT_S", 0.05)
+            key = _key()
+            with pytest.raises(RuntimeError):
+                adp.direct_read([(key, 0x1000, 0, 4096)])
+            assert fake.started.is_set()
+            assert not adp.direct_bank_available(0x1000)
+            fake.release.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if adp.direct_bank_available(0x1000):
+                    break
+                time.sleep(0.01)
+            assert adp.direct_bank_available(0x1000)
+        finally:
+            fake.release.set()
+            adp.close()
+
+    def test_runtime_failure_does_not_quarantine_bank(
+        self, tmp_path: Path
+    ) -> None:
+        class _FailingHyFile:
+            def handle_register(self, path: Path) -> int:
+                return 7
+
+            def handle_deregister(self, handle: int) -> None:
+                return None
+
+            def read(self, *args: object, **kwargs: object) -> int:
+                raise OSError("injected direct read failure")
+
+        adp = _adapter(tmp_path)
+        try:
+            adp._direct_read_active = True
+            adp._hyfile = _FailingHyFile()  # type: ignore[assignment]
+            adp._direct_banks[0x1000] = 4096
+            assert (
+                adp.direct_read([(_key(), 0x1000, 0, 4096)]) == 0
+            )
+            assert adp.direct_bank_available(0x1000)
+        finally:
+            adp.close()
 
 
 class TestClose:

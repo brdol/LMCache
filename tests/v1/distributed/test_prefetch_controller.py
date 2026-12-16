@@ -110,6 +110,22 @@ def wait_for_prefetch_result(
     return None
 
 
+def wait_for_completion_with_plan(
+    ctrl: PrefetchController,
+    req_id: int,
+    timeout: float = 5.0,
+    poll_interval: float = 0.05,
+):
+    """Poll query_prefetch_result_with_plan until a completion is published."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        completion = ctrl.query_prefetch_result_with_plan(req_id)
+        if completion is not None:
+            return completion
+        time.sleep(poll_interval)
+    return None
+
+
 def wait_for_lookup_result(
     ctrl: PrefetchController,
     req_id: int,
@@ -150,6 +166,32 @@ def make_adapter() -> MockL2Adapter:
     """Create a MockL2Adapter with fast bandwidth."""
     config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
     return MockL2Adapter(config)
+
+
+class _HangingLoadAdapter(MockL2Adapter):
+    """Mock adapter whose load tasks never report completion.
+
+    Simulates a host-side L2 read that is permanently stuck in a syscall.
+    """
+
+    def query_load_result(self, task_id):  # type: ignore[override]
+        return None
+
+
+class _DirectMockL2Adapter(MockL2Adapter):
+    """Mock adapter that reports every key as direct-readable."""
+
+    def supports_direct_read(self):
+        return True
+
+    def filter_direct_readable(self, keys, group_layout_descs):
+        return list(keys)
+
+    def has_direct_bank(self, base_ptr):
+        return True
+
+    def direct_bank_available(self, base_ptr):
+        return True
 
 
 def make_descriptor(index: int) -> AdapterDescriptor:
@@ -321,6 +363,94 @@ class TestSingleAdapterPrefetch:
         l1_manager.finish_read(prefix_keys)
         ctrl.stop()
         adapter.close()
+
+    def test_hung_load_does_not_block_other_requests(self, l1_manager):
+        """A stuck L2 load must not block lookup or other prefetch requests."""
+        adapter = _HangingLoadAdapter(
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        )
+        layout = make_layout()
+        hung_keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, hung_keys, layout)
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+            max_in_flight=2,
+        )
+        ctrl.start()
+        try:
+            hung_id = ctrl.submit_prefetch_request(
+                PrefetchRequestSpec(hung_keys, {0: layout})
+            )
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["load_phase_count"] == 1
+            )
+            # Lookup is published before the load finishes; the hung load does
+            # not hide it from the caller.
+            assert wait_for_lookup_result(ctrl, hung_id) == 3
+
+            other_key = make_object_key(100)
+            other_id = ctrl.submit_prefetch_request(
+                PrefetchRequestSpec([other_key], {0: layout})
+            )
+            assert wait_for_prefetch_result(ctrl, other_id) == 0
+            assert ctrl.query_prefetch_result(hung_id) is None
+            assert ctrl.report_status()["is_healthy"]
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_mixed_l1_and_direct_l2_plan(self, l1_manager):
+        """One request: first keys are L1 hits, the rest are direct L2 keys."""
+        adapter = _DirectMockL2Adapter(
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        )
+        layout = make_layout()
+        keys = [make_object_key(200 + i) for i in range(6)]
+
+        # L1 holds keys 0-1; L2 holds keys 2-5.
+        l1_keys = keys[:2]
+        l2_keys = keys[2:]
+        existing = l1_manager.reserve_write(
+            l1_keys, is_temporary=[False, False], layout_desc=layout, mode="new"
+        )
+        for key in l1_keys:
+            assert existing[key][0] == L1Error.SUCCESS
+        l1_manager.finish_write(l1_keys)
+        store_keys_in_l2(adapter, l2_keys, layout)
+
+        ctrl = PrefetchController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+        )
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(
+                PrefetchRequestSpec(keys, {0: layout})
+            )
+            completion = wait_for_completion_with_plan(ctrl, req_id)
+            assert completion is not None
+            assert completion.bitmap.popcount() == len(keys)
+            assert completion.direct_plan is not None
+            assert completion.direct_plan.keys() == frozenset(l2_keys)
+            for key in l2_keys:
+                assert completion.direct_plan.adapter_for(key) == 0
+
+            l1_reads = l1_manager.unsafe_read(l1_keys)
+            for key in l1_keys:
+                assert l1_reads[key][0] == L1Error.SUCCESS
+            l2_as_l1 = l1_manager.reserve_read(l2_keys)
+            for key in l2_keys:
+                assert l2_as_l1[key][0] == L1Error.KEY_NOT_EXIST
+            l1_manager.finish_read(l1_keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
 
     def test_segmented_prefix_with_gap(self, l1_manager):
         """SEGMENTED_PREFIX retains the post-gap keys: L2 {0,1,3,4} -> {0,1,3,4}.

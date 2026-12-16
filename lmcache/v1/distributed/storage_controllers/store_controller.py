@@ -653,6 +653,10 @@ class StoreController(StorageControllerInterface):
                 continue
 
             adapter = self._l2_adapters[adapter_index]
+            if adapter.uses_l1_lease():
+                # Non-TTL store pin: readers may still read, but eviction is
+                # blocked even after read_lock TTL expires.
+                l1_mgr.pin_read(successful_keys)
             try:
                 task_id = adapter.submit_store_task(successful_keys, successful_objs)
             except Exception:
@@ -661,6 +665,8 @@ class StoreController(StorageControllerInterface):
                     adapter_index,
                     len(successful_keys),
                 )
+                if adapter.uses_l1_lease():
+                    l1_mgr.unpin_read(successful_keys)
                 l1_mgr.finish_read(successful_keys)
                 continue
 
@@ -739,6 +745,9 @@ class StoreController(StorageControllerInterface):
         l1_mgr = self._l1_manager
         success = task.l2_store_result
 
+        adapter = self._l2_adapters[adapter_index]
+        if adapter.uses_l1_lease():
+            l1_mgr.unpin_read(task.read_locked_keys)
         l1_mgr.finish_read(task.read_locked_keys)
         del self._in_flight_tasks[task_key]
         self._status_in_flight_count -= 1
@@ -802,5 +811,8 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(task.read_locked_keys),
             )
+            adapter = self._l2_adapters.get(adapter_index)
+            if adapter is not None and adapter.uses_l1_lease():
+                l1_mgr.unpin_read(task.read_locked_keys)
             l1_mgr.finish_read(task.read_locked_keys)
         self._in_flight_tasks.clear()

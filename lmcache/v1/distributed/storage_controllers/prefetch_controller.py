@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Iterable
 import enum
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -1205,9 +1206,19 @@ class PrefetchController(StorageControllerInterface):
             per_adapter_objs = [
                 request.write_reserved_objs[key] for key in per_adapter_keys
             ]
-            task_id = self._l2_adapters[adapter_idx].submit_load_task(
-                per_adapter_keys, per_adapter_objs
-            )
+            adapter = self._l2_adapters[adapter_idx]
+            if adapter.uses_l1_lease():
+                # Non-TTL pin: a hung load must not let L1 evict/reuse the
+                # destination buffer after the TTL lock expires.
+                self._l1_manager.pin_write(per_adapter_keys)
+            try:
+                task_id = adapter.submit_load_task(
+                    per_adapter_keys, per_adapter_objs
+                )
+            except Exception:
+                if adapter.uses_l1_lease():
+                    self._l1_manager.unpin_write(per_adapter_keys)
+                raise
             request.pending_load_tasks[adapter_idx] = task_id
             plan_keys.extend(per_adapter_keys)
             # Per-adapter byte accounting for L2_LOAD_TASK_* throughput
@@ -1380,8 +1391,14 @@ class PrefetchController(StorageControllerInterface):
             for global_i in load_bitmap.gather(plan_indices):
                 result_bitmap.set(global_i)
 
-        # Separate loaded vs. failed among write-reserved keys
-        loaded_keys: list[ObjectKey] = result_bitmap.gather(request.keys)
+        # Direct-read keys are not L1 objects: they contribute to the hit
+        # bitmap but must never be finalized/touched in L1. Only keys whose
+        # loads actually wrote into L1 may transition their write locks.
+        if request.direct_bitmap.popcount() > 0:
+            l1_result_bitmap = result_bitmap & (~request.direct_bitmap)
+        else:
+            l1_result_bitmap = result_bitmap
+        loaded_keys: list[ObjectKey] = l1_result_bitmap.gather(request.keys)
         loaded_set = set(loaded_keys)
         failed_keys = [k for k in request.write_reserved_keys if k not in loaded_set]
 
@@ -1389,6 +1406,14 @@ class PrefetchController(StorageControllerInterface):
         self._release_l2_locks(request, keep={})
 
         l1_mgr = self._l1_manager
+
+        # All workers for this request have returned (success or failure).
+        # Release the non-TTL load pins before finalizing/deleting so the
+        # failed-key cleanup is not blocked by its own lease.
+        for lease_adapter_idx, lease_bitmap in request.load_plan.items():
+            lease_adapter = self._l2_adapters[lease_adapter_idx]
+            if lease_adapter.uses_l1_lease():
+                l1_mgr.unpin_write(lease_bitmap.gather(request.keys))
 
         # Finish — failed loads delete their buffer; the fold below decides
         # the final retained set and every read lock outside it is released.
@@ -1460,13 +1485,22 @@ class PrefetchController(StorageControllerInterface):
                 )
                 request.l1_readlocks = Bitmap(num_keys)
         else:
-            released = (result_bitmap & (~retained)).gather(request.keys)
+            if request.direct_bitmap.popcount() > 0:
+                l1_all_bitmap = result_bitmap & (~request.direct_bitmap)
+            else:
+                l1_all_bitmap = result_bitmap
+            released = (l1_all_bitmap & (~retained)).gather(request.keys)
             if released:
                 l1_mgr.finish_read(released, read_locks=request.num_kv_readers)
 
-        # LRU: the retained keys are the ones this request actually serves;
-        # touch them (locking/unlocking never refreshes recency).
-        retained_keys = retained.gather(request.keys)
+        # LRU: only L1-resident keys can be touched; direct keys never exist
+        # in L1. Locking/unlocking never refreshes recency.
+        if request.direct_bitmap.popcount() > 0:
+            retained_keys = (retained & (~request.direct_bitmap)).gather(
+                request.keys
+            )
+        else:
+            retained_keys = retained.gather(request.keys)
         if retained_keys:
             l1_mgr.touch_keys(retained_keys)
 

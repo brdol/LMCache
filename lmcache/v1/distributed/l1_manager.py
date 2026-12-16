@@ -50,26 +50,39 @@ class L1ObjectState:
     is_temporary: bool
     """ Whether the object is temporary (need to be deleted after read). """
 
+    write_pins: int = 0
+    """ Non-TTL pins for an in-flight load; overrides write-lock TTL. """
+
+    read_pins: int = 0
+    """ Non-TTL pins for an in-flight store; readers remain allowed. """
+
+    def pinned(self) -> bool:
+        """Whether an XDS lease currently protects this object."""
+        return self.write_pins > 0 or self.read_pins > 0
+
     def available_for_read(self) -> bool:
         """Check if the object is available for read.
 
         Returns:
-            True if the object is not write-locked, False otherwise.
+            True if the object is not write-locked and no load lease is
+            holding it, False otherwise.
         """
-        return not self.write_lock.is_locked()
+        return not self.write_lock.is_locked() and self.write_pins == 0
 
     def available_for_write(self) -> bool:
         """Check if the object is available for write.
 
         Returns:
-            True if the object is not write-locked and has no read locks
-            and is not a temporary object, False otherwise.
+            True if the object is not write-locked and has no read locks,
+            no store lease and is not a temporary object, False otherwise.
         """
 
         return (
             not self.write_lock.is_locked()
             and not self.read_lock.is_locked()
             and not self.is_temporary
+            and self.write_pins == 0
+            and self.read_pins == 0
         )
 
 
@@ -706,8 +719,17 @@ class L1Manager:
                 ret[key] = L1Error.KEY_NOT_EXIST
                 continue
 
-            locked = entry.read_lock.is_locked() or entry.write_lock.is_locked()
+            locked = (
+                entry.read_lock.is_locked()
+                or entry.write_lock.is_locked()
+                or entry.pinned()
+            )
             if locked and not force:
+                ret[key] = L1Error.KEY_IS_LOCKED
+                continue
+            if entry.pinned():
+                # A pinned object may still be touched by a hung I/O worker;
+                # force-delete must not free it.
                 ret[key] = L1Error.KEY_IS_LOCKED
                 continue
             if locked:
@@ -730,6 +752,43 @@ class L1Manager:
             )
         )
         return ret
+
+    @l1_mgr_synchronized
+    def pin_write(self, keys: list[ObjectKey]) -> None:
+        """Take a non-TTL load lease on existing keys.
+
+        The lease prevents eviction and read access even after the TTL lock
+        expires. It is released by :meth:`unpin_write` after the load worker
+        has finished (or never, if it never returns).
+        """
+        for key in keys:
+            entry = self._objects.get(key)
+            if entry is not None:
+                entry.write_pins += 1
+
+    @l1_mgr_synchronized
+    def unpin_write(self, keys: list[ObjectKey]) -> None:
+        """Release one load lease per key (clamped at zero)."""
+        for key in keys:
+            entry = self._objects.get(key)
+            if entry is not None and entry.write_pins > 0:
+                entry.write_pins -= 1
+
+    @l1_mgr_synchronized
+    def pin_read(self, keys: list[ObjectKey]) -> None:
+        """Take a non-TTL store lease; other readers remain allowed."""
+        for key in keys:
+            entry = self._objects.get(key)
+            if entry is not None:
+                entry.read_pins += 1
+
+    @l1_mgr_synchronized
+    def unpin_read(self, keys: list[ObjectKey]) -> None:
+        """Release one store lease per key (clamped at zero)."""
+        for key in keys:
+            entry = self._objects.get(key)
+            if entry is not None and entry.read_pins > 0:
+                entry.read_pins -= 1
 
     def touch_keys(self, keys: list[ObjectKey]):
         """Touch the given keys, marking the keys as accessed(retrieved or stored).
@@ -788,7 +847,11 @@ class L1Manager:
         locked_count = 0
 
         for key, entry in list(self._objects.items()):
-            if entry.write_lock.is_locked() or entry.read_lock.is_locked():
+            if (
+                entry.write_lock.is_locked()
+                or entry.read_lock.is_locked()
+                or entry.pinned()
+            ):
                 locked_count += 1
                 continue
             keys_to_clear.append(key)
@@ -833,7 +896,11 @@ class L1Manager:
         entry = self._objects.get(key, None)
         if entry is None:
             return False
-        return not entry.read_lock.is_locked() and not entry.write_lock.is_locked()
+        return (
+            not entry.read_lock.is_locked()
+            and not entry.write_lock.is_locked()
+            and not entry.pinned()
+        )
 
     def get_memory_usage(self) -> tuple[int, int]:
         """Get the current memory usage of L1 cache.

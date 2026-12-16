@@ -1118,26 +1118,101 @@ class StorageManager:
     def register_direct_bank(
         self, base_ptr: int, size: int
     ) -> list[object]:
-        """Register a GPU bank with the first direct-capable adapter.
+        """Register a GPU bank and activate every capable adapter.
+
+        The hipFile buffer registration is process-global and is performed
+        once by the first adapter that succeeds. Every other direct-capable
+        adapter independently probes its own mount and records the same bank.
 
         Args:
             base_ptr: Device base address, 4 KiB aligned.
             size: Bank size in bytes.
 
         Returns:
-            A one-element list with the registration token. The caller must
-            close the token before releasing the bank.
+            A one-element list with the buffer registration token. The caller
+            must close the token before releasing the bank.
 
         Raises:
             RuntimeError: If no adapter accepted the registration.
         """
+        tokens: list[object] = []
+        owner = None
         for _adapter_id, _desc, adapter in self._snapshot_adapters():
-            if adapter.supports_direct_read():
-                # hipFile buffer registration is process-global, so one
-                # adapter registers it and any direct-capable adapter can
-                # DMA into it.
-                return [adapter.register_direct_bank(base_ptr, size)]
-        raise RuntimeError("no direct-read capable L2 adapter")
+            if not adapter.supports_direct_read():
+                continue
+            if owner is None:
+                try:
+                    token = adapter.register_direct_bank(base_ptr, size)
+                    owner = adapter
+                    tokens.append(token)
+                except Exception:
+                    logger.warning(
+                        "Direct bank registration/probe failed for %s; "
+                        "trying the next adapter",
+                        _desc.type_name,
+                        exc_info=True,
+                    )
+            else:
+                try:
+                    token = adapter.adopt_direct_bank(base_ptr, size)
+                    if token is not None:
+                        tokens.append(token)
+                except Exception:
+                    logger.warning(
+                        "Direct bank adoption/probe failed for %s",
+                        _desc.type_name,
+                        exc_info=True,
+                    )
+        if owner is None or not tokens:
+            raise RuntimeError("no direct-read capable L2 adapter accepted bank")
+        return tokens
+
+    def set_direct_rank_available(
+        self,
+        model_name: str,
+        world_size: int,
+        kv_rank: int | None,
+        available: bool,
+    ) -> None:
+        """Publish a context's direct-read availability to adapters.
+
+        Args:
+            model_name: Model name of the registered context.
+            world_size: KV world size.
+            kv_rank: KV rank, or ``None`` when the client did not report it.
+            available: Whether the context has at least one usable bank.
+        """
+        if kv_rank is None:
+            return
+        for _adapter_id, _desc, adapter in self._snapshot_adapters():
+            adapter.set_direct_rank_available(
+                model_name, world_size, kv_rank, available
+            )
+
+    def clear_direct_rank(
+        self, model_name: str, world_size: int, kv_rank: int | None
+    ) -> None:
+        """Remove a context's direct-read capability entry."""
+        self.set_direct_rank_available(model_name, world_size, kv_rank, False)
+
+    def direct_bank_available(self, base_ptr: int) -> bool:
+        """Whether the shared direct bank ``base_ptr`` can be reused.
+
+        A bank may be adopted by several adapters. Quarantine is per adapter
+        (the one whose read timed out), but the device memory is shared, so
+        the bank is reusable only when every adapter that holds it agrees.
+        Adapters that did not register/adopt the bank are ignored.
+        """
+        holders = [
+            adapter
+            for _adapter_id, _desc, adapter in self._snapshot_adapters()
+            if adapter.has_direct_bank(base_ptr)
+        ]
+        if not holders:
+            return False
+        return all(
+            adapter.direct_bank_available(base_ptr) for adapter in holders
+        )
 
     def direct_read(
         self,

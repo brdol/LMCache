@@ -360,6 +360,13 @@ class L2AdapterInterface(ABC):
         """Register a listener to receive L2 adapter events."""
         self._listeners.append(listener)
 
+    def uses_l1_lease(self) -> bool:
+        """Whether load/store operations need non-TTL L1 lease pins.
+
+        The default keeps the official TTL lock semantics for FS/FS Native.
+        """
+        return False
+
     def supports_direct_read(self) -> bool:
         """Whether this adapter can currently serve GPU direct reads.
 
@@ -385,6 +392,47 @@ class L2AdapterInterface(ABC):
             The base implementation returns an empty list.
         """
         return []
+
+    def set_direct_rank_available(
+        self,
+        model_name: str,
+        world_size: int,
+        kv_rank: int,
+        available: bool,
+    ) -> None:
+        """Record whether a ``(model, world, rank)`` context has banks."""
+        return None
+
+    def adopt_direct_bank(self, base_ptr: int, size: int) -> object:
+        """Probe a bank already registered by another direct adapter.
+
+        Buffer registration is process-global; this only validates this
+        adapter's mount and records the bank for its own direct path.
+        """
+        return None
+
+    def has_direct_bank(self, base_ptr: int) -> bool:
+        """Whether this adapter registered or adopted ``base_ptr``.
+
+        Args:
+            base_ptr: Device base address of the bank.
+
+        Returns:
+            True when this adapter has a direct path for the bank. The
+            default is False.
+        """
+        return False
+
+    def direct_bank_available(self, base_ptr: int) -> bool:
+        """Whether a registered direct bank is currently reusable.
+
+        Args:
+            base_ptr: Device base address of the bank.
+
+        Returns:
+            True when the bank is not quarantined. The default is False.
+        """
+        return False
 
     def direct_read(
         self,

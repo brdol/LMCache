@@ -1464,7 +1464,10 @@ class LMCacheMPWorkerAdapter:
         """
         self.kv_caches = kv_caches
         transfer_ctx = create_transfer_context(kv_caches, mode=self._mp_transfer_mode)
-        layout_hints = self._layout_hints
+        layout_hints = dict(self._layout_hints or {})
+        # The server needs the KV rank to keep direct-read capability per
+        # TP/instance instead of forcing a model-wide all-or-nothing plan.
+        layout_hints.setdefault("kv_rank", self.worker_id)
         self.transfer_ctx = transfer_ctx
         try:
             # Register on the local, not self.transfer_ctx: a concurrent

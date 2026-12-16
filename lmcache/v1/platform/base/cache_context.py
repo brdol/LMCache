@@ -152,6 +152,11 @@ class BaseCacheContext(ABC):
         """Whether this context has usable direct-read banks."""
         return False
 
+    @property
+    def direct_bank_count(self) -> int:
+        """Number of direct-read banks owned by this context."""
+        return 0
+
     def direct_group_buffer(
         self, bank: int, slot: int, object_group_id: int
     ) -> torch.Tensor | None:

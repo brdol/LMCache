@@ -23,7 +23,13 @@ storage product own eviction.
 from __future__ import annotations
 
 # Standard
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from collections import OrderedDict
+from concurrent.futures import (
+    Future,
+    ThreadPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
+    as_completed,
+)
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, Optional, Sequence
 import asyncio
@@ -66,6 +72,8 @@ _SCAN_WORKERS = 4
 _SCAN_INFLIGHT = 512
 _SCAN_CALLBACK_BATCH = 256
 _ALIGNMENT = 4096
+_DIRECT_SIZES_MAX = 4096
+_DIRECT_READ_TIMEOUT_S = 3.0
 
 
 class XDSL2AdapterConfig(L2AdapterConfigBase):
@@ -223,11 +231,25 @@ class DirectReadRegistration:
     tensor alive: the context owns that.
     """
 
-    __slots__ = ("base_ptr", "size", "_adapter", "_closed", "_lock")
+    __slots__ = (
+        "base_ptr",
+        "size",
+        "owns_buffer",
+        "_adapter",
+        "_closed",
+        "_lock",
+    )
 
-    def __init__(self, base_ptr: int, size: int, adapter: "XDSL2Adapter") -> None:
+    def __init__(
+        self,
+        base_ptr: int,
+        size: int,
+        adapter: "XDSL2Adapter",
+        owns_buffer: bool = True,
+    ) -> None:
         self.base_ptr = base_ptr
         self.size = size
+        self.owns_buffer = owns_buffer
         self._adapter = adapter
         self._closed = False
         self._lock = threading.Lock()
@@ -300,11 +322,18 @@ class XDSL2Adapter(FSL2Adapter):
         self._driver_ready = False
         self._direct_failures = 0
         self._direct_reads = 0
+        self._direct_timeouts = 0
         self._direct_banks: dict[int, int] = {}
         self._direct_lock = threading.Lock()
-        self._direct_pool: Optional[ThreadPoolExecutor] = None
+        self._direct_inflight = threading.BoundedSemaphore(
+            max(1, config.num_workers // 2)
+        )
+        # base_ptr -> number of still-running hipFileRead futures. A bank in
+        # this map is not reusable until the count reaches zero.
+        self._quarantined_banks: dict[int, int] = {}
         self._hyfile: Optional["_HyFile"] = None
-        self._direct_sizes: dict[ObjectKey, int] = {}
+        self._direct_sizes: OrderedDict[ObjectKey, int] = OrderedDict()
+        self._direct_rank_available: dict[tuple[str, int, int], bool] = {}
 
         capacity = (
             int(config.max_capacity_gb * _GIB) if config.mode == "local" else 0
@@ -577,8 +606,14 @@ class XDSL2Adapter(FSL2Adapter):
             if not hit:
                 continue
             bitmap.set(idx)
-            if self._direct_requested:
+            # Only remote mode needs the lookup-time size to decide direct
+            # eligibility; local uses the index. Keep this cache bounded so a
+            # disabled/unused direct path cannot become an unbounded key table.
+            if self._direct_read_active and self._mode == "remote":
                 self._direct_sizes[miss[1]] = size
+                self._direct_sizes.move_to_end(miss[1])
+                while len(self._direct_sizes) > _DIRECT_SIZES_MAX:
+                    self._direct_sizes.popitem(last=False)
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
@@ -854,10 +889,6 @@ class XDSL2Adapter(FSL2Adapter):
             hyfile.driver_open()
             self._hyfile = hyfile
             self._driver_ready = True
-            self._direct_pool = ThreadPoolExecutor(
-                max_workers=min(self._num_workers, 8),
-                thread_name_prefix="xds-direct",
-            )
             logger.info(
                 "XDS HyFile driver ready on %s; direct probe deferred to "
                 "bank registration",
@@ -909,6 +940,27 @@ class XDSL2Adapter(FSL2Adapter):
         """Whether a bank probe has validated the direct-read path."""
         return self._direct_read_active
 
+    def uses_l1_lease(self) -> bool:
+        """XDS load/store resources use non-TTL L1 lease pins."""
+        return True
+
+    def set_direct_rank_available(
+        self,
+        model_name: str,
+        world_size: int,
+        kv_rank: int,
+        available: bool,
+    ) -> None:
+        """Record per-rank direct-read availability from a GPU context."""
+        self._direct_rank_available[(model_name, world_size, kv_rank)] = available
+
+    def direct_rank_available(self, key: ObjectKey) -> bool:
+        """Whether ``key``'s rank currently has a usable direct context."""
+        rank = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
+        return self._direct_rank_available.get(
+            (key.model_name, rank, key.kv_rank), False
+        )
+
     def supports_direct_read(self) -> bool:
         """Return whether this adapter is a candidate for direct reads.
 
@@ -933,6 +985,8 @@ class XDSL2Adapter(FSL2Adapter):
             return []
         eligible: list[ObjectKey] = []
         for key in keys:
+            if not self.direct_rank_available(key):
+                continue
             desc = group_layout_descs.get(key.object_group_id)
             if desc is None:
                 continue
@@ -990,13 +1044,36 @@ class XDSL2Adapter(FSL2Adapter):
             self._direct_banks[base_ptr] = size
         return DirectReadRegistration(base_ptr, size, self)
 
+    def adopt_direct_bank(
+        self, base_ptr: int, size: int
+    ) -> DirectReadRegistration:
+        """Probe this adapter's mount for a bank registered elsewhere."""
+        if not self.supports_direct_read() or self._hyfile is None:
+            raise RuntimeError("direct read is not available")
+        with self._direct_lock:
+            if base_ptr in self._quarantined_banks:
+                raise RuntimeError("direct bank is quarantined")
+            self._probe_direct_bank(base_ptr)
+            self._direct_read_active = True
+            self._direct_banks[base_ptr] = size
+            logger.info(
+                "XDS direct read enabled on %s (adopted bank 0x%x)",
+                self._base_path,
+                base_ptr,
+            )
+        return DirectReadRegistration(
+            base_ptr, size, self, owns_buffer=False
+        )
+
     def deregister_direct_bank(self, registration: DirectReadRegistration) -> None:
         """Deregister a bank previously returned by :meth:`register_direct_bank`."""
         with self._direct_lock:
             if registration.base_ptr not in self._direct_banks:
                 return
             self._direct_banks.pop(registration.base_ptr, None)
-            if self._hyfile is not None:
+            if not self._direct_banks:
+                self._direct_read_active = False
+            if registration.owns_buffer and self._hyfile is not None:
                 try:
                     self._hyfile.buffer_deregister(registration.base_ptr)
                 except Exception:
@@ -1026,17 +1103,21 @@ class XDSL2Adapter(FSL2Adapter):
         """
         if not self._direct_read_active or self._hyfile is None:
             raise RuntimeError("direct read is not active")
-        pool = self._direct_pool
-        if pool is None:
-            raise RuntimeError("direct read pool is not initialized")
+
+        with self._direct_lock:
+            for _key, base, _offset, _size in requests:
+                if base in self._quarantined_banks:
+                    raise RuntimeError(
+                        f"direct bank 0x{base:x} is quarantined"
+                    )
 
         def _one(req: tuple[ObjectKey, int, int, int]) -> int:
             key, base, offset, size = req
             path = self._key_to_path(key)
             hyfile = self._hyfile
-            if hyfile is None:
-                raise RuntimeError("HyFile driver is not open")
             try:
+                if hyfile is None:
+                    raise RuntimeError("HyFile driver is not open")
                 handle = hyfile.handle_register(path)
                 try:
                     read = hyfile.read(
@@ -1054,17 +1135,80 @@ class XDSL2Adapter(FSL2Adapter):
                     self._direct_failures += 1
                 logger.warning("XDS direct read failed: %s", path, exc_info=True)
                 raise
+            finally:
+                self._direct_inflight.release()
+
+        futures: list[Future[int]] = []
+        future_base: dict[Future[int], int] = {}
+        for req in requests:
+            if not self._direct_inflight.acquire(blocking=False):
+                continue
+            base = req[1]
+            fut = self._io_pool.submit(_one, req)
+            future_base[fut] = base
+            fut.add_done_callback(
+                lambda _f, b=base: self._on_direct_read_done(b)
+            )
+            futures.append(fut)
+
+        if not futures:
+            raise RuntimeError("direct read in-flight budget exhausted")
 
         total = 0
-        futures = [pool.submit(_one, req) for req in requests]
-        for fut in as_completed(futures):
-            try:
-                total += fut.result()
-            except Exception:
-                continue
+        try:
+            for fut in as_completed(futures, timeout=_DIRECT_READ_TIMEOUT_S):
+                try:
+                    total += fut.result()
+                except Exception:
+                    continue
+        except FuturesTimeoutError:
+            # The worker threads may still be in hipFileRead. Keep their
+            # banks out of the free pool until every outstanding read ends.
+            with self._direct_lock:
+                self._direct_timeouts += 1
+                for fut, base in future_base.items():
+                    if fut.done():
+                        continue
+                    # Conservative: quarantine the whole bank even if only
+                    # one key of the batch is still outstanding.
+                    self._quarantined_banks[base] = (
+                        self._quarantined_banks.get(base, 0) + 1
+                    )
+            logger.warning(
+                "XDS direct read timed out after %.1fs; %d bank(s) quarantined",
+                _DIRECT_READ_TIMEOUT_S,
+                len(set(future_base.values())),
+            )
+            raise RuntimeError("direct read timed out") from None
         with self._direct_lock:
             self._direct_reads += 1
         return total
+
+    def _on_direct_read_done(self, base: int) -> None:
+        """Release a quarantined bank when its last read future completes."""
+        with self._direct_lock:
+            pending = self._quarantined_banks.get(base)
+            if pending is None:
+                return
+            pending -= 1
+            if pending <= 0:
+                self._quarantined_banks.pop(base, None)
+            else:
+                self._quarantined_banks[base] = pending
+
+    def has_direct_bank(self, base: int) -> bool:
+        """Whether this adapter registered or adopted ``base``."""
+        with self._direct_lock:
+            return base in self._direct_banks
+
+    def direct_bank_available(self, base: int) -> bool:
+        """Whether ``base`` may be used for a new direct read."""
+        with self._direct_lock:
+            return (
+                self._direct_read_active
+                and base in self._direct_banks
+                and base not in self._quarantined_banks
+            )
 
     # ------------------------------------------------------------------
     # Status / cleanup
@@ -1077,6 +1221,8 @@ class XDSL2Adapter(FSL2Adapter):
             direct_banks = len(self._direct_banks)
             direct_failures = self._direct_failures
             direct_reads = self._direct_reads
+            direct_timeouts = self._direct_timeouts
+            quarantined_banks = len(self._quarantined_banks)
         return {
             "is_healthy": self._loop_thread.is_alive(),
             "type": "XDSL2Adapter",
@@ -1103,6 +1249,8 @@ class XDSL2Adapter(FSL2Adapter):
             "direct_banks": direct_banks,
             "direct_reads": direct_reads,
             "direct_failures": direct_failures,
+            "direct_timeouts": direct_timeouts,
+            "quarantined_banks": quarantined_banks,
         }
 
     def close(self) -> None:
@@ -1125,10 +1273,6 @@ class XDSL2Adapter(FSL2Adapter):
                     "leaving the HyFile driver open for process teardown",
                     len(self._direct_banks),
                 )
-            direct_pool = self._direct_pool
-            self._direct_pool = None
-        if direct_pool is not None:
-            direct_pool.shutdown(wait=False, cancel_futures=True)
 
         super().close()
         self._io_pool.shutdown(wait=False, cancel_futures=True)

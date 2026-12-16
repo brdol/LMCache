@@ -783,6 +783,7 @@ class ContextEntry:
     cache_context: BaseCacheContext
     model_name: str
     world_size: int
+    kv_rank: int | None = None
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     event_backend: EventIPCBackend | None = None
@@ -986,6 +987,9 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
         if not entries:
             return
         for entry in entries:
+            self._ctx.storage_manager.clear_direct_rank(
+                entry.model_name, entry.world_size, entry.kv_rank
+            )
             entry.cache_context.close()
             self._ctx.layout_desc_registry.unregister(
                 entry.model_name, entry.world_size
@@ -1094,6 +1098,34 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                 instance_id,
                 exc_info=True,
             )
+        raw_kv_rank = (
+            layout_hints.get("kv_rank") if isinstance(layout_hints, dict) else None
+        )
+        kv_rank = (
+            ObjectKey.ComputeKVRank(
+                world_size=world_size,
+                global_rank=int(raw_kv_rank),
+                local_world_size=world_size,
+                local_rank=int(raw_kv_rank),
+            )
+            if raw_kv_rank is not None
+            else None
+        )
+        self._ctx.storage_manager.set_direct_rank_available(
+            model_name,
+            world_size,
+            kv_rank,
+            cache_context.direct_read_active,
+        )
+        logger.info(
+            "Direct rank capability: model=%s world=%s raw_rank=%s "
+            "packed_rank=%s active=%s",
+            model_name,
+            world_size,
+            raw_kv_rank,
+            kv_rank,
+            cache_context.direct_read_active,
+        )
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
         event_backend = get_event_ipc_backend(cache_context.device)
@@ -1123,6 +1155,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                 cache_context=cache_context,
                 model_name=model_name,
                 world_size=world_size,
+                kv_rank=kv_rank,
                 last_seen=now,
                 has_liveness_signal=False,
                 event_backend=event_backend,
@@ -1658,12 +1691,30 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                             batch_keys = in_window_keys[
                                 batch_start : batch_start + batch_size
                             ]
-                            bank = batch_no % 2
+                            bank_count = max(
+                                1, cache_context.direct_bank_count
+                            )
+                            bank = -1
+                            base = 0
+                            for offset in range(bank_count):
+                                candidate = (batch_no + offset) % bank_count
+                                candidate_base = cache_context.direct_bank_base(
+                                    candidate
+                                )
+                                if self._ctx.storage_manager.direct_bank_available(
+                                    candidate_base
+                                ):
+                                    bank = candidate
+                                    base = candidate_base
+                                    break
+                            if bank < 0:
+                                raise RuntimeError(
+                                    "no direct bank is currently available"
+                                )
                             cache_context.wait_direct_bank(bank)
                             requests: dict[
                                 int, list[tuple[ObjectKey, int, int, int]]
                             ] = defaultdict(list)
-                            base = cache_context.direct_bank_base(bank)
                             expected_direct = 0
                             for slot, obj_key in enumerate(batch_keys):
                                 buffer = cache_context.direct_group_buffer(

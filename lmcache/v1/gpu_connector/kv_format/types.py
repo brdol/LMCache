@@ -52,6 +52,8 @@ class LayoutHints(TypedDict, total=False):
             daemon-side un-flattening and 3-D to 4-D reshaping even when
             tensor parallelism leaves one KV head per rank.
         head_dim: Per-head dimension. Used by TRT-LLM (same).
+        kv_rank: Worker KV rank. Used by direct-read capability planning so
+            each TP/rank can enable direct reads independently.
     """
 
     kv_layout: KVLayoutName
@@ -59,3 +61,4 @@ class LayoutHints(TypedDict, total=False):
     tokens_per_block: int
     kv_list_layout: Literal["k_v"]
     head_dim: int
+    kv_rank: int

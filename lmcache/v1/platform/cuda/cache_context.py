@@ -41,6 +41,9 @@ from lmcache.v1.platform.base.cache_context import BaseCacheContext
 logger = init_logger(__name__)
 
 _ALIGNMENT = 4096
+# Default direct-read bank count. Kept as a module constant so the read path
+# never hard-codes 2; a future config can override it without changing logic.
+_DIRECT_BANK_COUNT_DEFAULT = 2
 
 
 def unwrap_kv_cache_tensors(kv_caches: KVCache) -> list[torch.Tensor]:
@@ -342,7 +345,7 @@ class _TempGPUBuffer:
 
 
 class _DirectReadBanks:
-    """Two banks of ``max_batch_size`` object-group slots for direct reads.
+    """A pool of banks of ``max_batch_size`` object-group slots for direct reads.
 
     Each bank is a flat uint8 GPU allocation. A slot holds one chunk's object
     groups laid out at 4 KiB-aligned offsets, matching the file size of each
@@ -666,7 +669,7 @@ class GPUCacheContext(BaseCacheContext):
             self.device_,
         )
         try:
-            banks.allocate(2)
+            banks.allocate(_DIRECT_BANK_COUNT_DEFAULT)
             tokens: list[object] = []
             for bank_idx in range(banks.bank_count):
                 register = getattr(storage_manager, "register_direct_bank")
@@ -698,6 +701,13 @@ class GPUCacheContext(BaseCacheContext):
     def direct_read_active(self) -> bool:
         """Whether direct-read banks are registered for this context."""
         return self._direct_banks is not None
+
+    @property
+    def direct_bank_count(self) -> int:
+        """Number of direct-read banks owned by this context."""
+        if self._direct_banks is None:
+            return 0
+        return self._direct_banks.bank_count
 
     def direct_group_buffer(
         self, bank: int, slot: int, object_group_id: int

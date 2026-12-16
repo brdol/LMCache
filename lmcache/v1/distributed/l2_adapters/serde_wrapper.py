@@ -308,6 +308,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def supports_global_eviction(self) -> bool:
         return self._inner.supports_global_eviction
 
+    def uses_l1_lease(self) -> bool:
+        return self._inner.uses_l1_lease()
+
     def get_usage(self) -> AdapterUsage:
         return self._inner.get_usage()
 

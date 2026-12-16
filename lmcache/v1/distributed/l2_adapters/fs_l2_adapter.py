@@ -13,7 +13,7 @@ from __future__ import annotations
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 import asyncio
 import os
 import threading
@@ -24,10 +24,6 @@ if TYPE_CHECKING:
         L1MemoryDesc,
     )
     from lmcache.v1.memory_management import MemoryObj
-
-# Third Party
-import aiofiles
-import aiofiles.os
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -48,6 +44,25 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+# aiofiles is only used by the Python ``fs`` adapter.  XDS and FS Native
+# override every async I/O path; load this lazily so importing those adapters
+# never touches the optional dependency.
+aiofiles: Any = None
+
+
+def _load_aiofiles() -> Any:
+    """Import aiofiles for the Python FS adapter, with a clear error."""
+    try:
+        import aiofiles
+        import aiofiles.os
+    except ImportError as exc:
+        raise RuntimeError(
+            "The fs L2 adapter requires aiofiles; install it or use "
+            "type=fs_native/type=xds instead."
+        ) from exc
+    return aiofiles
+
 
 _KEY_SEP = "@"
 # ``@`` in both ``model_name`` and ``cache_salt`` is rejected by
@@ -273,6 +288,9 @@ class FSL2Adapter(L2AdapterInterface):
                 calls). The caller retains ownership and must shut it down
                 after :meth:`close`.
         """
+        if type(self) is FSL2Adapter:
+            global aiofiles
+            aiofiles = _load_aiofiles()
         super().__init__(max_capacity_bytes=max_capacity_bytes)
         self._config = config
         base = config.base_path

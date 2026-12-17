@@ -492,22 +492,30 @@ class TestDirectTimeout:
 
 
 
-class TestDirectBankLocking:
-    """Transfers into one bank are serialized, transfers into other banks
-    are not.
+class TestDirectRanges:
+    """A bank is registered as one range per direct-read target.
 
-    The driver does not protect the per-request bookkeeping of a registered
-    buffer against concurrent transfers, so two transfers into the same bank
-    corrupt each other. Different banks are independent registrations and
-    must keep running in parallel.
+    The driver keeps its per-transfer bookkeeping per registered range, so
+    concurrent transfers into one range corrupt each other while transfers
+    into different ranges are independent. The adapter therefore registers
+    every (slot, group) range of a bank separately and addresses the range
+    that holds the destination; no lock is involved.
     """
 
-    class _OverlapHyFile:
+    class _RecordingHyFile:
         def __init__(self) -> None:
-            self._lock = threading.Lock()
-            self.active: dict[int, int] = {}
-            self.max_per_bank = 0
-            self.max_total = 0
+            self.registered: list[tuple[int, int]] = []
+            self.deregistered: list[int] = []
+            self.reads: list[tuple[int, int, int]] = []
+            self.fail_at = -1
+
+        def buffer_register(self, base: int, length: int) -> None:
+            if len(self.registered) == self.fail_at:
+                raise RuntimeError("injected buffer_register failure")
+            self.registered.append((base, length))
+
+        def buffer_deregister(self, base: int) -> None:
+            self.deregistered.append(base)
 
         def handle_register(self, path: Path) -> int:
             return 7
@@ -523,65 +531,109 @@ class TestDirectBankLocking:
             file_offset: int = 0,
             device_offset: int = 0,
         ) -> int:
-            with self._lock:
-                self.active[base] = self.active.get(base, 0) + 1
-                self.max_per_bank = max(
-                    self.max_per_bank, self.active[base]
-                )
-                self.max_total = max(self.max_total, sum(self.active.values()))
-            time.sleep(0.05)
-            with self._lock:
-                self.active[base] -= 1
+            self.reads.append((base, size, device_offset))
             return size
 
-    def _run(self, adp: XDSL2Adapter, base: int) -> None:
-        adp.direct_read([(_key(), base, 0, 4096)])
-
-    def test_same_bank_transfers_are_serialized(
+    def test_register_registers_each_range_and_read_addresses_it(
         self, tmp_path: Path
     ) -> None:
         adp = _adapter(tmp_path)
-        fake = self._OverlapHyFile()
+        fake = self._RecordingHyFile()
+        base = 0x10000
+        ranges = [(0, 8192), (8192, 16384)]
         try:
-            adp._direct_read_active = True
+            adp._direct_requested = True
+            adp._driver_ready = True
             adp._hyfile = fake  # type: ignore[assignment]
-            adp._direct_banks[0x1000] = 4096
-            threads = [
-                threading.Thread(target=self._run, args=(adp, 0x1000))
-                for _ in range(4)
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            assert fake.max_per_bank == 1
+            token = adp.register_direct_bank(base, 24576, ranges)
+            assert fake.registered == [(base, 8192), (base + 8192, 16384)]
+
+            # direct read into the second range: base=range base, offset 0
+            assert adp.direct_read([(_key(), base, 8192, 4096)]) == 4096
+            assert fake.reads[-1] == (base + 8192, 4096, 0)
+
+            # direct read inside a range keeps the in-range offset
+            assert adp.direct_read([(_key(), base, 8192 + 4096, 4096)]) == 4096
+            assert fake.reads[-1] == (base + 8192, 4096, 4096)
+
+            token.close()
+            assert fake.deregistered == [base, base + 8192]
+            assert not adp.direct_bank_available(base)
         finally:
             adp.close()
 
-    def test_different_banks_run_in_parallel(self, tmp_path: Path) -> None:
+    def test_register_rolls_back_when_a_range_fails(
+        self, tmp_path: Path
+    ) -> None:
         adp = _adapter(tmp_path)
-        fake = self._OverlapHyFile()
+        fake = self._RecordingHyFile()
+        fake.fail_at = 1
         try:
-            adp._direct_read_active = True
+            adp._direct_requested = True
+            adp._driver_ready = True
             adp._hyfile = fake  # type: ignore[assignment]
-            adp._direct_banks[0x1000] = 4096
-            adp._direct_banks[0x2000] = 4096
-            threads = [
-                threading.Thread(
-                    target=self._run,
-                    args=(adp, 0x1000 if index % 2 == 0 else 0x2000),
+            with pytest.raises(RuntimeError):
+                adp.register_direct_bank(
+                    0x10000, 24576, [(0, 8192), (8192, 16384)]
                 )
-                for index in range(4)
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            assert fake.max_per_bank == 1
-            assert fake.max_total > 1
+            assert fake.deregistered == [0x10000]
+            assert not adp.direct_bank_available(0x10000)
         finally:
             adp.close()
 
+    def test_register_rejects_overlapping_or_unaligned_ranges(
+        self, tmp_path: Path
+    ) -> None:
+        adp = _adapter(tmp_path)
+        adp._direct_requested = True
+        adp._driver_ready = True
+        adp._hyfile = self._RecordingHyFile()  # type: ignore[assignment]
+        try:
+            with pytest.raises(ValueError):
+                adp.register_direct_bank(
+                    0x10000, 8192, [(0, 8192), (4096, 4096)]
+                )
+            with pytest.raises(ValueError):
+                adp.register_direct_bank(0x10000, 8192, [(0, 100)])
+        finally:
+            adp.close()
+
+    def test_adopt_records_ranges_without_reregistering(
+        self, tmp_path: Path
+    ) -> None:
+        adp = _adapter(tmp_path)
+        fake = self._RecordingHyFile()
+        base = 0x10000
+        ranges = [(0, 8192), (8192, 16384)]
+        try:
+            adp._direct_requested = True
+            adp._driver_ready = True
+            adp._hyfile = fake  # type: ignore[assignment]
+            adp.adopt_direct_bank(base, 24576, ranges)
+            assert fake.registered == []
+            assert adp.direct_read([(_key(), base, 8192, 4096)]) == 4096
+            assert fake.reads[-1] == (base + 8192, 4096, 0)
+        finally:
+            adp.close()
+
+    def test_read_outside_registered_ranges_fails(
+        self, tmp_path: Path
+    ) -> None:
+        adp = _adapter(tmp_path)
+        fake = self._RecordingHyFile()
+        base = 0x10000
+        try:
+            adp._direct_requested = True
+            adp._driver_ready = True
+            adp._hyfile = fake  # type: ignore[assignment]
+            adp.register_direct_bank(base, 16384, [(0, 8192), (8192, 8192)])
+            fake.reads.clear()  # drop the startup probe read
+            # request a range that crosses the two registrations
+            assert adp.direct_read([(_key(), base, 4096, 8192)]) == 0
+            assert adp._direct_failures == 1
+            assert fake.reads == []
+        finally:
+            adp.close()
 
 
 class TestClose:

@@ -389,6 +389,25 @@ class _DirectReadBanks:
     def slot_size(self) -> int:
         return self._slot_size
 
+    def group_ranges(self) -> list[tuple[int, int]]:
+        """Return the ``(offset, size)`` of every direct-read target range.
+
+        One range per ``(slot, object_group)``: the destination of exactly
+        one direct read. The ranges are disjoint and cover the same bytes as
+        the bank itself; they are what gets registered with the driver so
+        concurrent transfers into different ranges stay independent.
+
+        Returns:
+            ``(offset, size)`` pairs relative to the bank base, in slot
+            order then object-group order.
+        """
+        ranges: list[tuple[int, int]] = []
+        for slot in range(self._max_batch):
+            slot_base = slot * self._slot_size
+            for gid, size in enumerate(self._group_sizes):
+                ranges.append((slot_base + self._group_offsets[gid], size))
+        return ranges
+
     def bank_size(self, bank: int) -> int:
         return self._banks[bank].numel()
 
@@ -671,10 +690,11 @@ class GPUCacheContext(BaseCacheContext):
         try:
             banks.allocate(_DIRECT_BANK_COUNT_DEFAULT)
             tokens: list[object] = []
+            ranges = banks.group_ranges()
             for bank_idx in range(banks.bank_count):
                 register = getattr(storage_manager, "register_direct_bank")
                 registrations = register(
-                    banks.bank_base(bank_idx), banks.bank_size(bank_idx)
+                    banks.bank_base(bank_idx), banks.bank_size(bank_idx), ranges
                 )
                 tokens.extend(registrations)
                 # Publish incrementally so a later registration failure can

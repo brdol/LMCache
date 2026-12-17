@@ -6,7 +6,7 @@ Distributed multi-tier storage manager for MP mode
 # Standard
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Iterator, Literal, Optional
+from typing import Iterator, Literal, Optional, Sequence
 import threading
 import time
 
@@ -1116,7 +1116,10 @@ class StorageManager:
         )
 
     def register_direct_bank(
-        self, base_ptr: int, size: int
+        self,
+        base_ptr: int,
+        size: int,
+        ranges: Optional[Sequence[tuple[int, int]]] = None,
     ) -> list[object]:
         """Register a GPU bank and activate every capable adapter.
 
@@ -1127,6 +1130,11 @@ class StorageManager:
         Args:
             base_ptr: Device base address, 4 KiB aligned.
             size: Bank size in bytes.
+            ranges: Optional disjoint ``(offset, size)`` ranges inside the
+                bank; one per direct-read target. When omitted the whole
+                bank is registered as a single range. The driver keeps its
+                per-transfer bookkeeping per registered range, so disjoint
+                ranges may be read concurrently while one range may not.
 
         Returns:
             A one-element list with the buffer registration token. The caller
@@ -1142,7 +1150,9 @@ class StorageManager:
                 continue
             if owner is None:
                 try:
-                    token = adapter.register_direct_bank(base_ptr, size)
+                    token = adapter.register_direct_bank(
+                        base_ptr, size, ranges
+                    )
                     owner = adapter
                     tokens.append(token)
                 except Exception:
@@ -1154,7 +1164,7 @@ class StorageManager:
                     )
             else:
                 try:
-                    token = adapter.adopt_direct_bank(base_ptr, size)
+                    token = adapter.adopt_direct_bank(base_ptr, size, ranges)
                     if token is not None:
                         tokens.append(token)
                 except Exception:

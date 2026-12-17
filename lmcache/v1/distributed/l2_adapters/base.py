@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping, Optional, Sequence
 import threading
 
 if TYPE_CHECKING:
@@ -403,11 +403,22 @@ class L2AdapterInterface(ABC):
         """Record whether a ``(model, world, rank)`` context has banks."""
         return None
 
-    def adopt_direct_bank(self, base_ptr: int, size: int) -> object:
+    def adopt_direct_bank(
+        self,
+        base_ptr: int,
+        size: int,
+        ranges: Optional[Sequence[tuple[int, int]]] = None,
+    ) -> object:
         """Probe a bank already registered by another direct adapter.
 
         Buffer registration is process-global; this only validates this
         adapter's mount and records the bank for its own direct path.
+
+        Args:
+            base_ptr: Device base address of the bank.
+            size: Bank size in bytes.
+            ranges: Registered ``(offset, size)`` ranges inside the bank, if
+                the owner registered it as several ranges instead of one.
         """
         return None
 

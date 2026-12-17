@@ -325,14 +325,15 @@ class XDSL2Adapter(FSL2Adapter):
         self._direct_timeouts = 0
         self._direct_banks: dict[int, int] = {}
         self._direct_lock = threading.Lock()
-        # One lock per registered bank. The driver does not protect the
-        # per-request bookkeeping of a registration against concurrent
-        # transfers, so two transfers into the same bank corrupt each other
-        # (measured on the target storage: wrong bytes, other requests' data
-        # landing in the buffer). Transfers into *different* banks are
-        # independent, so per-bank locks keep the parallelism the bank pool
-        # allows while staying correct.
-        self._bank_locks: dict[int, threading.Lock] = {}
+        # bank base -> [(registered range base, length)] in bank order. The
+        # driver keeps its per-transfer bookkeeping per registered range:
+        # concurrent transfers into one range corrupt each other, while
+        # transfers into different ranges are independent. A bank is
+        # therefore registered as one range per direct-read target and reads
+        # address the range that contains the destination. No lock is needed:
+        # the targets of one batch are distinct ranges, and the engine
+        # serializes the retrieves of one context.
+        self._direct_ranges: dict[int, list[tuple[int, int]]] = {}
         self._direct_inflight = threading.BoundedSemaphore(
             max(1, config.num_workers // 2)
         )
@@ -910,10 +911,10 @@ class XDSL2Adapter(FSL2Adapter):
             self._driver_ready = False
 
     def _probe_direct_bank(self, base_ptr: int) -> None:
-        """Verify handle registration and a read into an already-registered bank.
+        """Verify handle registration and a read into a registered range.
 
         Args:
-            base_ptr: Device base of a bank that has just been registered.
+            base_ptr: Device base of a range that has just been registered.
 
         Raises:
             Exception: If the mount cannot register a handle or the read comes
@@ -1012,12 +1013,87 @@ class XDSL2Adapter(FSL2Adapter):
             eligible.append(key)
         return eligible
 
-    def register_direct_bank(self, base_ptr: int, size: int) -> DirectReadRegistration:
-        """Register a GPU bank with hipFile.
+    @staticmethod
+    def _normalize_ranges(
+        base_ptr: int,
+        size: int,
+        ranges: Sequence[tuple[int, int]] | None,
+    ) -> list[tuple[int, int]]:
+        """Validate and return the bank's registered ranges.
+
+        Args:
+            base_ptr: Device base address of the bank.
+            size: Bank size in bytes.
+            ranges: ``(offset, length)`` ranges inside the bank, or None for
+                the whole bank as one range.
+
+        Returns:
+            ``(absolute base, length)`` pairs.
+
+        Raises:
+            ValueError: If a range is empty, unaligned, out of the bank, or
+                overlaps another range.
+        """
+        if ranges is None:
+            pairs = [(0, size)]
+        else:
+            pairs = list(ranges)
+        if not pairs:
+            raise ValueError("direct bank has no registered ranges")
+        absolute: list[tuple[int, int]] = []
+        last_end = 0
+        for offset, length in pairs:
+            if length <= 0:
+                raise ValueError(f"direct range length {length} is not positive")
+            if offset < 0 or offset + length > size:
+                raise ValueError(
+                    f"direct range [{offset}, {offset + length}) is outside "
+                    f"the bank (size {size})"
+                )
+            if offset < last_end:
+                raise ValueError("direct ranges overlap")
+            if offset % _ALIGNMENT != 0 or length % _ALIGNMENT != 0:
+                raise ValueError(
+                    f"direct range at offset {offset} length {length} is not "
+                    "4 KiB aligned"
+                )
+            absolute.append((base_ptr + offset, length))
+            last_end = offset + length
+        return absolute
+
+    def _first_probe_range(
+        self, ranges: list[tuple[int, int]]
+    ) -> int:
+        """Return the base of the first registered range large enough to probe.
+
+        Args:
+            ranges: Registered ``(base, length)`` pairs.
+
+        Returns:
+            Base address to probe.
+
+        Raises:
+            RuntimeError: If no range holds one probe write (4 KiB).
+        """
+        for base, length in ranges:
+            if length >= _ALIGNMENT:
+                return base
+        raise RuntimeError("no registered range is large enough to probe")
+
+    def register_direct_bank(
+        self,
+        base_ptr: int,
+        size: int,
+        ranges: Sequence[tuple[int, int]] | None = None,
+    ) -> DirectReadRegistration:
+        """Register a GPU bank with hipFile, one range per direct target.
 
         Args:
             base_ptr: Device base address of the bank (4 KiB aligned).
             size: Bank size in bytes.
+            ranges: ``(offset, length)`` ranges inside the bank; one per
+                direct-read target. ``None`` registers the whole bank as a
+                single range.
 
         Returns:
             A token that deregisters the bank when closed.
@@ -1025,6 +1101,7 @@ class XDSL2Adapter(FSL2Adapter):
         Raises:
             RuntimeError: If the direct path is not active or registration
                 fails.
+            ValueError: If the ranges are invalid.
         """
         if not self.supports_direct_read() or self._hyfile is None:
             raise RuntimeError("direct read is not available")
@@ -1032,38 +1109,66 @@ class XDSL2Adapter(FSL2Adapter):
             raise ValueError(
                 f"direct bank base 0x{base_ptr:x} is not 4 KiB aligned"
             )
+        absolute = self._normalize_ranges(base_ptr, size, ranges)
         with self._direct_lock:
-            self._hyfile.buffer_register(base_ptr, size)
+            registered: list[int] = []
             try:
+                for range_base, length in absolute:
+                    self._hyfile.buffer_register(range_base, length)
+                    registered.append(range_base)
                 if not self._direct_read_active:
-                    self._probe_direct_bank(base_ptr)
+                    self._probe_direct_bank(
+                        self._first_probe_range(absolute)
+                    )
                     self._direct_read_active = True
                     logger.info(
                         "XDS direct read enabled on %s", self._base_path
                     )
             except Exception:
-                try:
-                    self._hyfile.buffer_deregister(base_ptr)
-                except Exception:
-                    logger.warning(
-                        "XDS direct probe rollback failed", exc_info=True
-                    )
+                for range_base in registered:
+                    try:
+                        self._hyfile.buffer_deregister(range_base)
+                    except Exception:
+                        logger.warning(
+                            "XDS direct probe rollback failed", exc_info=True
+                        )
                 raise
             self._direct_banks[base_ptr] = size
+            self._direct_ranges[base_ptr] = absolute
+            logger.info(
+                "XDS direct bank 0x%x registered as %d range(s), %d bytes",
+                base_ptr,
+                len(absolute),
+                size,
+            )
         return DirectReadRegistration(base_ptr, size, self)
 
     def adopt_direct_bank(
-        self, base_ptr: int, size: int
+        self,
+        base_ptr: int,
+        size: int,
+        ranges: Sequence[tuple[int, int]] | None = None,
     ) -> DirectReadRegistration:
-        """Probe this adapter's mount for a bank registered elsewhere."""
+        """Probe this adapter's mount for a bank registered elsewhere.
+
+        Args:
+            base_ptr: Device base address of the bank.
+            size: Bank size in bytes.
+            ranges: The ``(offset, length)`` ranges the owner registered.
+
+        Returns:
+            A token that releases this adapter's view of the bank.
+        """
         if not self.supports_direct_read() or self._hyfile is None:
             raise RuntimeError("direct read is not available")
+        absolute = self._normalize_ranges(base_ptr, size, ranges)
         with self._direct_lock:
             if base_ptr in self._quarantined_banks:
                 raise RuntimeError("direct bank is quarantined")
-            self._probe_direct_bank(base_ptr)
+            self._probe_direct_bank(self._first_probe_range(absolute))
             self._direct_read_active = True
             self._direct_banks[base_ptr] = size
+            self._direct_ranges[base_ptr] = absolute
             logger.info(
                 "XDS direct read enabled on %s (adopted bank 0x%x)",
                 self._base_path,
@@ -1079,33 +1184,54 @@ class XDSL2Adapter(FSL2Adapter):
             if registration.base_ptr not in self._direct_banks:
                 return
             self._direct_banks.pop(registration.base_ptr, None)
+            ranges = self._direct_ranges.pop(registration.base_ptr, [])
             if not self._direct_banks:
                 self._direct_read_active = False
-            if registration.owns_buffer and self._hyfile is not None:
+        if registration.owns_buffer and self._hyfile is not None:
+            for range_base, _length in ranges:
                 try:
-                    self._hyfile.buffer_deregister(registration.base_ptr)
+                    self._hyfile.buffer_deregister(range_base)
                 except Exception:
                     logger.warning(
-                        "XDS direct bank deregister failed: 0x%x",
-                        registration.base_ptr,
+                        "XDS direct range deregister failed: 0x%x",
+                        range_base,
                         exc_info=True,
                     )
 
-    def _bank_lock(self, base_ptr: int) -> threading.Lock:
-        """Return the lock that serializes the transfers into one bank.
+    def _locate_range(
+        self, base_ptr: int, offset: int, size: int
+    ) -> tuple[int, int]:
+        """Find the registered range that holds a direct-read destination.
 
         Args:
-            base_ptr: Base address of the registered bank.
+            base_ptr: Bank base address.
+            offset: Destination offset inside the bank.
+            size: Destination length in bytes.
 
         Returns:
-            The lock guarding that bank.
+            ``(range base, offset inside the range)``.
+
+        Raises:
+            RuntimeError: If the destination is not covered by a registered
+                range.
         """
+        target = base_ptr + offset
         with self._direct_lock:
-            lock = self._bank_locks.get(base_ptr)
-            if lock is None:
-                lock = threading.Lock()
-                self._bank_locks[base_ptr] = lock
-            return lock
+            ranges = self._direct_ranges.get(base_ptr)
+            if ranges is None:
+                bank_size = self._direct_banks.get(base_ptr)
+                if bank_size is None:
+                    raise RuntimeError(
+                        f"direct bank 0x{base_ptr:x} is not registered"
+                    )
+                ranges = [(base_ptr, bank_size)]
+        for range_base, length in ranges:
+            if range_base <= target and target + size <= range_base + length:
+                return range_base, target - range_base
+        raise RuntimeError(
+            f"direct target 0x{target:x}+{size} is not inside a registered "
+            f"range of bank 0x{base_ptr:x}"
+        )
 
     def direct_read(
         self,
@@ -1142,21 +1268,20 @@ class XDSL2Adapter(FSL2Adapter):
             try:
                 if hyfile is None:
                     raise RuntimeError("HyFile driver is not open")
-                # Serialize the driver-visible sequence against the other
-                # transfers that target the same bank. Transfers into other
-                # banks are independent and run in parallel.
-                with self._bank_lock(base):
-                    handle = hyfile.handle_register(path)
-                    try:
-                        read = hyfile.read(
-                            handle,
-                            base,
-                            size,
-                            file_offset=0,
-                            device_offset=offset,
-                        )
-                    finally:
-                        hyfile.handle_deregister(handle)
+                range_base, range_offset = self._locate_range(
+                    base, offset, size
+                )
+                handle = hyfile.handle_register(path)
+                try:
+                    read = hyfile.read(
+                        handle,
+                        range_base,
+                        size,
+                        file_offset=0,
+                        device_offset=range_offset,
+                    )
+                finally:
+                    hyfile.handle_deregister(handle)
                 if read != size:
                     raise OSError(
                         f"direct short read {read}/{size} for {path}"
@@ -1251,6 +1376,9 @@ class XDSL2Adapter(FSL2Adapter):
         usage = self.get_usage()
         with self._direct_lock:
             direct_banks = len(self._direct_banks)
+            direct_ranges = sum(
+                len(ranges) for ranges in self._direct_ranges.values()
+            )
             direct_failures = self._direct_failures
             direct_reads = self._direct_reads
             direct_timeouts = self._direct_timeouts
@@ -1279,6 +1407,7 @@ class XDSL2Adapter(FSL2Adapter):
             "direct_read_configured": self._direct_requested,
             "direct_read_active": self._direct_read_active,
             "direct_banks": direct_banks,
+            "direct_ranges": direct_ranges,
             "direct_reads": direct_reads,
             "direct_failures": direct_failures,
             "direct_timeouts": direct_timeouts,

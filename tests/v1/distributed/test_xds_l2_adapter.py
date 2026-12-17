@@ -491,6 +491,99 @@ class TestDirectTimeout:
             adp.close()
 
 
+
+class TestDirectBankLocking:
+    """Transfers into one bank are serialized, transfers into other banks
+    are not.
+
+    The driver does not protect the per-request bookkeeping of a registered
+    buffer against concurrent transfers, so two transfers into the same bank
+    corrupt each other. Different banks are independent registrations and
+    must keep running in parallel.
+    """
+
+    class _OverlapHyFile:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.active: dict[int, int] = {}
+            self.max_per_bank = 0
+            self.max_total = 0
+
+        def handle_register(self, path: Path) -> int:
+            return 7
+
+        def handle_deregister(self, handle: int) -> None:
+            return None
+
+        def read(
+            self,
+            handle: int,
+            base: int,
+            size: int,
+            file_offset: int = 0,
+            device_offset: int = 0,
+        ) -> int:
+            with self._lock:
+                self.active[base] = self.active.get(base, 0) + 1
+                self.max_per_bank = max(
+                    self.max_per_bank, self.active[base]
+                )
+                self.max_total = max(self.max_total, sum(self.active.values()))
+            time.sleep(0.05)
+            with self._lock:
+                self.active[base] -= 1
+            return size
+
+    def _run(self, adp: XDSL2Adapter, base: int) -> None:
+        adp.direct_read([(_key(), base, 0, 4096)])
+
+    def test_same_bank_transfers_are_serialized(
+        self, tmp_path: Path
+    ) -> None:
+        adp = _adapter(tmp_path)
+        fake = self._OverlapHyFile()
+        try:
+            adp._direct_read_active = True
+            adp._hyfile = fake  # type: ignore[assignment]
+            adp._direct_banks[0x1000] = 4096
+            threads = [
+                threading.Thread(target=self._run, args=(adp, 0x1000))
+                for _ in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            assert fake.max_per_bank == 1
+        finally:
+            adp.close()
+
+    def test_different_banks_run_in_parallel(self, tmp_path: Path) -> None:
+        adp = _adapter(tmp_path)
+        fake = self._OverlapHyFile()
+        try:
+            adp._direct_read_active = True
+            adp._hyfile = fake  # type: ignore[assignment]
+            adp._direct_banks[0x1000] = 4096
+            adp._direct_banks[0x2000] = 4096
+            threads = [
+                threading.Thread(
+                    target=self._run,
+                    args=(adp, 0x1000 if index % 2 == 0 else 0x2000),
+                )
+                for index in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            assert fake.max_per_bank == 1
+            assert fake.max_total > 1
+        finally:
+            adp.close()
+
+
+
 class TestClose:
     def test_delete_after_close_is_noop(self, tmp_path: Path) -> None:
         adp = _adapter(tmp_path)

@@ -325,8 +325,14 @@ class XDSL2Adapter(FSL2Adapter):
         self._direct_timeouts = 0
         self._direct_banks: dict[int, int] = {}
         self._direct_lock = threading.Lock()
-        # Serializes the HyFile driver calls of the direct-read path.
-        self._hyfile_lock = threading.Lock()
+        # One lock per registered bank. The driver does not protect the
+        # per-request bookkeeping of a registration against concurrent
+        # transfers, so two transfers into the same bank corrupt each other
+        # (measured on the target storage: wrong bytes, other requests' data
+        # landing in the buffer). Transfers into *different* banks are
+        # independent, so per-bank locks keep the parallelism the bank pool
+        # allows while staying correct.
+        self._bank_locks: dict[int, threading.Lock] = {}
         self._direct_inflight = threading.BoundedSemaphore(
             max(1, config.num_workers // 2)
         )
@@ -1085,6 +1091,22 @@ class XDSL2Adapter(FSL2Adapter):
                         exc_info=True,
                     )
 
+    def _bank_lock(self, base_ptr: int) -> threading.Lock:
+        """Return the lock that serializes the transfers into one bank.
+
+        Args:
+            base_ptr: Base address of the registered bank.
+
+        Returns:
+            The lock guarding that bank.
+        """
+        with self._direct_lock:
+            lock = self._bank_locks.get(base_ptr)
+            if lock is None:
+                lock = threading.Lock()
+                self._bank_locks[base_ptr] = lock
+            return lock
+
     def direct_read(
         self,
         requests: Sequence[tuple[ObjectKey, int, int, int]],
@@ -1120,15 +1142,10 @@ class XDSL2Adapter(FSL2Adapter):
             try:
                 if hyfile is None:
                     raise RuntimeError("HyFile driver is not open")
-                # Serialize the whole driver-visible sequence. LMCache 0.4.2
-                # (commit deef44af) found hipfile DMA calls to be unsafe under
-                # concurrency and fixed it with a class-level lock around
-                # open/register/io/close. The 2026-12-16 host30 runs show the
-                # same symptom on the read side: identical direct-read request
-                # tuples (keys, offsets, sizes, bank, slot) and identical L2
-                # bytes, yet three different wrong answers. Probe A/B: keep the
-                # lock to see whether the divergence disappears.
-                with self._hyfile_lock:
+                # Serialize the driver-visible sequence against the other
+                # transfers that target the same bank. Transfers into other
+                # banks are independent and run in parallel.
+                with self._bank_lock(base):
                     handle = hyfile.handle_register(path)
                     try:
                         read = hyfile.read(

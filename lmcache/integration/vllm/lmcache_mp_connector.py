@@ -4,6 +4,7 @@
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 import math
+import os
 import sys
 
 # Third Party
@@ -110,6 +111,14 @@ logger = lmcache_init_logger(__name__)
 
 _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 _MAX_LCM_EXPANSION_FACTOR = 4
+
+# HCU fix (b3626584a): under mamba_cache_mode=align + speculative decoding
+# (MTP/EAGLE) the mamba block table is not append-only — interior state blocks
+# are nulled/freed and speculative blocks are relocated in place. Overwrite the
+# connector's incremental snapshot with vLLM's authoritative block-table
+# snapshot each step. Set LMCACHE_HCU_AUTH_BLOCK_IDS=0 to restore the old
+# behavior for debugging only.
+_USE_AUTH_BLOCK_IDS = os.environ.get("LMCACHE_HCU_AUTH_BLOCK_IDS", "1") != "0"
 
 
 # Helper functions
@@ -1196,6 +1205,35 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                         free_end,
                     )
 
+    def _sync_authoritative_block_ids(self, scheduler_output: SchedulerOutput) -> None:
+        """Overwrite local block-id snapshots with vLLM's authoritative table.
+
+        Must run at the start of :meth:`build_connector_meta`, after all of
+        this step's allocations are complete and before any request is
+        processed. Under ``mamba_cache_mode=align`` with speculative decoding
+        the incremental append-only snapshot can contain null, freed, or
+        relocated speculative blocks; vLLM exposes the authoritative per-request
+        block table in ``scheduler_output.kv_connector_block_state.block_ids``.
+
+        Args:
+            scheduler_output: The scheduler output for this step.
+        """
+        if not _USE_AUTH_BLOCK_IDS:
+            return
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        if block_state is None:
+            return
+        snap = getattr(block_state, "block_ids", None) or {}
+        fixed = 0
+        for req_id, block_ids in snap.items():
+            tracker = self.request_trackers.get(req_id)
+            if tracker is None or not block_ids:
+                continue
+            tracker.set_authoritative_block_ids(tuple(block_ids))
+            fixed += 1
+        if fixed:
+            logger.debug("authoritative block ids synced for %d requests", fixed)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -1210,6 +1248,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         metadata = LMCacheMPConnectorMetadata()
         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
+
+        self._sync_authoritative_block_ids(scheduler_output)
 
         self._process_retrieve_requests(metadata)
         self._process_new_requests(scheduler_output, metadata)

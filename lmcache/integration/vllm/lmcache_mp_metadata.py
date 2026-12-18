@@ -142,6 +142,28 @@ class LMCacheMPRequestTracker:
                     group_block_ids
                 )
 
+    def set_authoritative_block_ids(
+        self,
+        block_ids: tuple[list[int], ...],
+    ) -> None:
+        """Replace the local block-id snapshot with vLLM's authoritative one.
+
+        Under ``mamba_cache_mode=align`` + speculative decoding the mamba block
+        table is not append-only (interior state blocks are nulled/freed and
+        speculative blocks are relocated in place), so the connector's
+        incremental snapshot can point at the wrong blocks. This replaces it
+        wholesale with the per-engine-group block lists from
+        ``SchedulerOutput.kv_connector_block_state.block_ids``.
+
+        Args:
+            block_ids: Per-engine-group block-id lists for the request.
+        """
+        self.allocated_block_ids = {
+            engine_group_idx: list(group_block_ids)
+            for engine_group_idx, group_block_ids in enumerate(block_ids)
+            if group_block_ids
+        }
+
     def num_allocated_blocks(self) -> dict[int, int]:
         return {
             engine_group_idx: len(blocks)

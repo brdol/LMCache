@@ -1,22 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """XDS/ParaStor POSIX L2 adapter for the LMCache MP data path.
 
-The adapter stores one ``ObjectKey`` per file, exactly like
-:class:`~lmcache.v1.distributed.l2_adapters.fs_l2_adapter.FSL2Adapter`, but
-changes the write primitive and adds the pieces the storage deployment needs:
-
-* overwrite in place without ``O_TRUNC`` (write the full object, then
-  ``ftruncate`` to the object length), so a concurrent writer can never leave a
-  full-length file with a zeroed prefix;
-* an optional in-memory key index for local mode, populated at store time and
-  by a background scan started when an eviction listener is installed;
-* bounded per-request I/O concurrency on one shared worker pool;
-* optional direct read from a GPU-resident bank registered by the cache
-  context (host-only deployments simply leave ``direct_read`` off).
-
-The file name/layout is inherited from ``fs_l2_adapter``. Remote mode uses the
-same file semantics but keeps no key index, does no scanning and lets the
-storage product own eviction.
+One file per ``ObjectKey`` with in-place overwrite and an optional HyFile
+direct-read path. File naming and layout match ``fs_l2_adapter``.
 """
 
 # Future
@@ -73,15 +59,12 @@ _SCAN_INFLIGHT = 512
 _SCAN_CALLBACK_BATCH = 256
 _ALIGNMENT = 4096
 _DIRECT_SIZES_MAX = 4096
-_DIRECT_READ_TIMEOUT_S = 3.0
+_DIRECT_READ_TIMEOUT_DEFAULT_S = 3
+_DIRECT_READ_TIMEOUT_MAX_S = 24 * 60 * 60
 
 
 class XDSL2AdapterConfig(L2AdapterConfigBase):
-    """Configuration for the XDS/ParaStor adapter.
-
-    ``direct_read`` is only a request: the adapter probes HyFile at startup and
-    disables the direct path when the mount or driver cannot support it.
-    """
+    """Configuration for the XDS/ParaStor adapter."""
 
     def __init__(
         self,
@@ -95,6 +78,7 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
         num_workers: int = 32,
         direct_read: bool = False,
         direct_write: bool = False,
+        direct_read_timeout_s: int = _DIRECT_READ_TIMEOUT_DEFAULT_S,
         library_path: Optional[str] = None,
         read_ahead_size: Optional[int] = None,
     ) -> None:
@@ -113,7 +97,9 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
                 unbounded.
             num_workers: Worker threads for file I/O.
             direct_read: Request the HyFile direct-read path.
-            direct_write: Reserved; direct write is not implemented.
+            direct_write: Direct-write configuration flag.
+            direct_read_timeout_s: Direct-read deadline in whole seconds;
+                must be in [1, 86400].
             library_path: Optional ``libhyfile.so`` override.
             read_ahead_size: Optional readahead probe size for host loads.
         """
@@ -127,6 +113,7 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
         self.num_workers = num_workers
         self.direct_read = direct_read
         self.direct_write = direct_write
+        self.direct_read_timeout_s = direct_read_timeout_s
         self.library_path = library_path
         self.read_ahead_size = read_ahead_size
 
@@ -177,6 +164,19 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
 
         num_workers = cls._validate_num_workers(d.get("num_workers", 32))
 
+        direct_read_timeout_s = d.get(
+            "direct_read_timeout_s", _DIRECT_READ_TIMEOUT_DEFAULT_S
+        )
+        if isinstance(direct_read_timeout_s, bool) or not isinstance(
+            direct_read_timeout_s, int
+        ):
+            raise ValueError("direct_read_timeout_s must be an integer")
+        if not 1 <= direct_read_timeout_s <= _DIRECT_READ_TIMEOUT_MAX_S:
+            raise ValueError(
+                "direct_read_timeout_s must be in [1, "
+                f"{_DIRECT_READ_TIMEOUT_MAX_S}]"
+            )
+
         library_path = d.get("library_path")
         if library_path is not None and not isinstance(library_path, str):
             raise ValueError("library_path must be a string")
@@ -201,6 +201,7 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
             num_workers=num_workers,
             direct_read=_bool("direct_read", False),
             direct_write=_bool("direct_write", False),
+            direct_read_timeout_s=direct_read_timeout_s,
             library_path=library_path,
             read_ahead_size=read_ahead_size,
         )
@@ -217,7 +218,8 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
             "- max_capacity_gb (float): local capacity cap, 0 = unbounded\n"
             "- num_workers (int): file I/O workers (default 32)\n"
             "- direct_read (bool): request HyFile GPU direct read\n"
-            "- direct_write (bool): reserved; ignored in this version\n"
+            "- direct_write (bool): direct-write configuration flag\n"
+            "- direct_read_timeout_s (int): whole-second direct-read deadline\n"
             "- library_path (str): optional libhyfile.so path\n"
             "- read_ahead_size (int): optional host readahead probe"
         )
@@ -227,8 +229,8 @@ class DirectReadRegistration:
     """A GPU bank registered with hipFile.
 
     The owning cache context keeps this token for the bank's lifetime and calls
-    :meth:`close` before destroying the bank. It deliberately does not keep the
-    tensor alive: the context owns that.
+    :meth:`close` before destroying the bank. The token does not keep the
+    tensor alive; the context owns it.
     """
 
     __slots__ = (
@@ -315,24 +317,19 @@ class XDSL2Adapter(FSL2Adapter):
         self._scan_skipped = 0
         self._scan_error = ""
 
-        # Direct read state. ``direct_read_active`` is set only after the
-        # startup probe succeeds; a failed probe leaves the host path intact.
         self._direct_requested = config.direct_read
+        self._direct_read_timeout_s = config.direct_read_timeout_s
         self._direct_read_active = False
+        self._unaligned_read_ok = False
         self._driver_ready = False
         self._direct_failures = 0
         self._direct_reads = 0
         self._direct_timeouts = 0
         self._direct_banks: dict[int, int] = {}
         self._direct_lock = threading.Lock()
-        # bank base -> [(registered range base, length)] in bank order. The
-        # driver keeps its per-transfer bookkeeping per registered range:
-        # concurrent transfers into one range corrupt each other, while
-        # transfers into different ranges are independent. A bank is
-        # therefore registered as one range per direct-read target and reads
-        # address the range that contains the destination. No lock is needed:
-        # the targets of one batch are distinct ranges, and the engine
-        # serializes the retrieves of one context.
+        # bank base -> registered ranges. Driver concurrency is per range:
+        # disjoint ranges are safe, overlapping ones are rejected. Reads
+        # address the range containing the target.
         self._direct_ranges: dict[int, list[tuple[int, int]]] = {}
         self._direct_inflight = threading.BoundedSemaphore(
             max(1, config.num_workers // 2)
@@ -386,7 +383,7 @@ class XDSL2Adapter(FSL2Adapter):
     # ------------------------------------------------------------------
 
     def _key_to_path(self, key: ObjectKey) -> Path:
-        """Return the sharded path for ``key`` (see the design's layout)."""
+        """Return the sharded path for ``key``."""
         name = _object_key_to_filename(key)
         if self._subdir_levels == 0:
             return self._base_path / name
@@ -426,12 +423,7 @@ class XDSL2Adapter(FSL2Adapter):
         return key in self._key_sizes
 
     def _commit_store(self, key: ObjectKey, size: int) -> None:
-        """Record a successful store and update usage/LRU accounting.
-
-        Table mutation and notification happen in one synchronous block on the
-        event loop. A smaller rewrite only updates the table: over-counting is
-        safe and is corrected by a later full rewrite.
-        """
+        """Record a successful store and update usage/LRU accounting."""
         old = self._key_sizes.get(key)
         try:
             if old is None:
@@ -615,9 +607,7 @@ class XDSL2Adapter(FSL2Adapter):
             if not hit:
                 continue
             bitmap.set(idx)
-            # Only remote mode needs the lookup-time size to decide direct
-            # eligibility; local uses the index. Keep this cache bounded so a
-            # disabled/unused direct path cannot become an unbounded key table.
+            # Remote lookup size hint for direct-read eligibility.
             if self._direct_read_active and self._mode == "remote":
                 self._direct_sizes[miss[1]] = size
                 self._direct_sizes.move_to_end(miss[1])
@@ -887,9 +877,7 @@ class XDSL2Adapter(FSL2Adapter):
     def _init_direct_read(self) -> None:
         """Open the HyFile driver and create the direct-read worker pool.
 
-        The mount capability is probed only when the first GPU bank is
-        registered: that probe uses the context's real device allocation,
-        avoiding a throw-away allocation on an unrelated device.
+        The mount is probed when the first GPU bank is registered.
         """
         try:
             from lmcache.v1.gpu_connector._hyfile import HyFile
@@ -899,8 +887,8 @@ class XDSL2Adapter(FSL2Adapter):
             self._hyfile = hyfile
             self._driver_ready = True
             logger.info(
-                "XDS HyFile driver ready on %s; direct probe deferred to "
-                "bank registration",
+                "XDS HyFile driver ready on %s; direct read will be probed "
+                "at first bank registration",
                 self._base_path,
             )
         except Exception:
@@ -944,6 +932,66 @@ class XDSL2Adapter(FSL2Adapter):
             except OSError:
                 pass
 
+    def _probe_unaligned_read(self, ranges: list[tuple[int, int]]) -> None:
+        """Probe whether this mount accepts a non-4 KiB read length.
+
+        The registered buffer range is 4 KiB aligned; the ``hipFileRead``
+        length is the object's real size. If the mount rejects an unaligned
+        length, unaligned object groups remain on the host path.
+
+        Args:
+            ranges: Registered ``(base, length)`` ranges for the bank.
+        """
+        if self._hyfile is None or self._unaligned_read_ok:
+            return
+        size = _ALIGNMENT + _ALIGNMENT // 2
+        base_ptr = next(
+            (base for base, length in ranges if length >= size), None
+        )
+        if base_ptr is None:
+            logger.info(
+                "XDS unaligned direct-read probe skipped on %s: no range >= %d",
+                self._base_path,
+                size,
+            )
+            return
+        probe = (
+            self._base_path
+            / f".xds_direct_unaligned_probe.{os.getpid()}.{id(self)}"
+        )
+        try:
+            fd = os.open(probe, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+            try:
+                os.write(fd, b"\0" * size)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            handle = self._hyfile.handle_register(probe)
+            try:
+                read = self._hyfile.read(handle, base_ptr, size, 0, 0)
+            finally:
+                self._hyfile.handle_deregister(handle)
+            if read != size:
+                raise OSError(
+                    f"direct unaligned probe short read {read}/{size}"
+                )
+            self._unaligned_read_ok = True
+            logger.info(
+                "XDS unaligned direct reads enabled on %s", self._base_path
+            )
+        except Exception:
+            logger.warning(
+                "XDS unaligned direct reads unavailable on %s; "
+                "unaligned object groups will use host I/O",
+                self._base_path,
+                exc_info=True,
+            )
+        finally:
+            try:
+                os.unlink(probe)
+            except OSError:
+                pass
+
     @property
     def direct_read_active(self) -> bool:
         """Whether a bank probe has validated the direct-read path."""
@@ -971,12 +1019,7 @@ class XDSL2Adapter(FSL2Adapter):
         )
 
     def supports_direct_read(self) -> bool:
-        """Return whether this adapter is a candidate for direct reads.
-
-        This means the driver opened and the user requested ``direct_read``;
-        the mount is probed by :meth:`register_direct_bank`, after which
-        :attr:`direct_read_active` becomes true.
-        """
+        """Return whether direct reads were requested and the driver opened."""
         return self._direct_requested and self._driver_ready
 
     def filter_direct_readable(
@@ -984,11 +1027,9 @@ class XDSL2Adapter(FSL2Adapter):
         keys: Sequence[ObjectKey],
         group_layout_descs: Mapping[int, MemoryLayoutDesc],
     ) -> list[ObjectKey]:
-        """Return the subset whose expected size matches the stored file.
+        """Return keys whose expected size matches the stored file.
 
-        Local keys use the index; remote keys use the st_size captured by the
-        preceding lookup. The check keeps the direct plan from including a
-        truncated file that the read path would only discover later.
+        Unaligned sizes require a successful mount probe.
         """
         if not self._direct_read_active:
             return []
@@ -1003,12 +1044,14 @@ class XDSL2Adapter(FSL2Adapter):
                 shape.numel() * dtype.itemsize
                 for shape, dtype in zip(desc.shapes, desc.dtypes, strict=True)
             )
-            if expected <= 0 or expected % _ALIGNMENT != 0:
+            if expected <= 0:
                 continue
             known = self._key_sizes.get(key)
             if known is None and self._mode == "remote":
                 known = self._direct_sizes.get(key)
             if known is None or known != expected:
+                continue
+            if expected % _ALIGNMENT != 0 and not self._unaligned_read_ok:
                 continue
             eligible.append(key)
         return eligible
@@ -1124,6 +1167,7 @@ class XDSL2Adapter(FSL2Adapter):
                     logger.info(
                         "XDS direct read enabled on %s", self._base_path
                     )
+                self._probe_unaligned_read(absolute)
             except Exception:
                 for range_base in registered:
                     try:
@@ -1167,6 +1211,7 @@ class XDSL2Adapter(FSL2Adapter):
                 raise RuntimeError("direct bank is quarantined")
             self._probe_direct_bank(self._first_probe_range(absolute))
             self._direct_read_active = True
+            self._probe_unaligned_read(absolute)
             self._direct_banks[base_ptr] = size
             self._direct_ranges[base_ptr] = absolute
             logger.info(
@@ -1313,27 +1358,25 @@ class XDSL2Adapter(FSL2Adapter):
 
         total = 0
         try:
-            for fut in as_completed(futures, timeout=_DIRECT_READ_TIMEOUT_S):
+            for fut in as_completed(futures, timeout=self._direct_read_timeout_s):
                 try:
                     total += fut.result()
                 except Exception:
                     continue
         except FuturesTimeoutError:
-            # The worker threads may still be in hipFileRead. Keep their
-            # banks out of the free pool until every outstanding read ends.
+            # Outstanding workers keep their banks out of the free pool.
             with self._direct_lock:
                 self._direct_timeouts += 1
                 for fut, base in future_base.items():
                     if fut.done():
                         continue
-                    # Conservative: quarantine the whole bank even if only
-                    # one key of the batch is still outstanding.
+                    # One outstanding read quarantines the whole bank.
                     self._quarantined_banks[base] = (
                         self._quarantined_banks.get(base, 0) + 1
                     )
             logger.warning(
-                "XDS direct read timed out after %.1fs; %d bank(s) quarantined",
-                _DIRECT_READ_TIMEOUT_S,
+                "XDS direct read timed out after %ds; %d bank(s) quarantined",
+                self._direct_read_timeout_s,
                 len(set(future_base.values())),
             )
             raise RuntimeError("direct read timed out") from None
@@ -1406,9 +1449,11 @@ class XDSL2Adapter(FSL2Adapter):
             "driver_ready": self._driver_ready,
             "direct_read_configured": self._direct_requested,
             "direct_read_active": self._direct_read_active,
+            "direct_unaligned_read": self._unaligned_read_ok,
             "direct_banks": direct_banks,
             "direct_ranges": direct_ranges,
             "direct_reads": direct_reads,
+            "direct_read_timeout_s": self._direct_read_timeout_s,
             "direct_failures": direct_failures,
             "direct_timeouts": direct_timeouts,
             "quarantined_banks": quarantined_banks,

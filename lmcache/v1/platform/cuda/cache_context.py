@@ -41,8 +41,6 @@ from lmcache.v1.platform.base.cache_context import BaseCacheContext
 logger = init_logger(__name__)
 
 _ALIGNMENT = 4096
-# Default direct-read bank count. Kept as a module constant so the read path
-# never hard-codes 2; a future config can override it without changing logic.
 _DIRECT_BANK_COUNT_DEFAULT = 2
 
 
@@ -390,22 +388,26 @@ class _DirectReadBanks:
         return self._slot_size
 
     def group_ranges(self) -> list[tuple[int, int]]:
-        """Return the ``(offset, size)`` of every direct-read target range.
+        """Return the registered ``(offset, aligned_size)`` of every target.
 
         One range per ``(slot, object_group)``: the destination of exactly
-        one direct read. The ranges are disjoint and cover the same bytes as
-        the bank itself; they are what gets registered with the driver so
-        concurrent transfers into different ranges stay independent.
+        one direct read. The ranges are disjoint and cover the slot's padded
+        bytes; their lengths are rounded up to 4 KiB because
+        ``hipFileBufRegister`` requires aligned ranges. ``group_sizes`` still
+        holds the real object lengths used by actual reads.
 
         Returns:
-            ``(offset, size)`` pairs relative to the bank base, in slot
-            order then object-group order.
+            ``(offset, aligned_size)`` pairs relative to the bank base, in
+            slot order then object-group order.
         """
         ranges: list[tuple[int, int]] = []
         for slot in range(self._max_batch):
             slot_base = slot * self._slot_size
             for gid, size in enumerate(self._group_sizes):
-                ranges.append((slot_base + self._group_offsets[gid], size))
+                aligned_size = (size + _ALIGNMENT - 1) & ~(_ALIGNMENT - 1)
+                ranges.append(
+                    (slot_base + self._group_offsets[gid], aligned_size)
+                )
         return ranges
 
     def bank_size(self, bank: int) -> int:

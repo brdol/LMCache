@@ -120,6 +120,17 @@ class TestConfig:
                 {"base_path": "/x", "subdir_levels": 0, "subdir_chars": 1}
             )
 
+    def test_direct_read_timeout_validation(self) -> None:
+        config = XDSL2AdapterConfig.from_dict(
+            {"base_path": "/x", "direct_read_timeout_s": 1800}
+        )
+        assert config.direct_read_timeout_s == 1800
+        for bad in (0, -1, 1.5, True, 86401):
+            with pytest.raises(ValueError):
+                XDSL2AdapterConfig.from_dict(
+                    {"base_path": "/x", "direct_read_timeout_s": bad}
+                )
+
     def test_remote_rejects_eviction(self, tmp_path: Path) -> None:
         config = XDSL2AdapterConfig(base_path=str(tmp_path), mode="remote")
         config.eviction_config = object()  # type: ignore[assignment]
@@ -275,6 +286,32 @@ class TestScan:
         finally:
             adp.close()
 
+    def test_scan_flushes_final_partial_batch(self, tmp_path: Path) -> None:
+        """The tail below the callback batch size must still reach the table."""
+        # First Party
+        from lmcache.v1.distributed.eviction import L2EvictionPolicy
+        from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
+        from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
+            _object_key_to_filename,
+        )
+
+        keys = [_key(i) for i in range(1, 301)]
+        for i, key in enumerate(keys, start=1):
+            (tmp_path / _object_key_to_filename(key)).write_bytes(b"x" * i)
+
+        adp = _adapter(tmp_path)
+        try:
+            adp.register_listener(L2EvictionPolicy(LRUEvictionPolicy()))
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and adp._scan_in_progress:
+                time.sleep(0.01)
+            assert not adp._scan_in_progress
+            assert adp._scan_entries == len(keys)
+            assert len(adp._key_sizes) == len(keys)
+            assert adp.get_usage().total_bytes_used == sum(range(1, 301))
+        finally:
+            adp.close()
+
 
 class TestDirectReadPlan:
     def test_plan_queries_and_completion(self) -> None:
@@ -312,6 +349,59 @@ class TestDirectReadPlan:
             assert adp.filter_direct_readable([key], {0: layout}) == []
         finally:
             adp.close()
+
+    def test_filter_allows_unaligned_size_only_after_probe(
+        self, tmp_path: Path
+    ) -> None:
+        adp = _adapter(tmp_path)
+        try:
+            packed = ObjectKey.ComputeKVRank(2, 0, 2, 0)
+            key = ObjectKey(
+                chunk_hash=b"unaligned", model_name="m", kv_rank=packed
+            )
+            size = 29_747_200  # 4 KiB * 7262 + 2048
+            layout = MemoryLayoutDesc(
+                shapes=[torch.Size([size])], dtypes=[torch.uint8]
+            )
+            adp._direct_read_active = True
+            adp._key_sizes[key] = size
+            adp.set_direct_rank_available("m", 2, packed, True)
+            assert adp.filter_direct_readable([key], {0: layout}) == []
+            adp._unaligned_read_ok = True
+            assert adp.filter_direct_readable([key], {0: layout}) == [key]
+        finally:
+            adp.close()
+
+
+class TestDirectBankRanges:
+    def test_group_ranges_align_registration_length_only(self) -> None:
+        # First Party
+        from lmcache.v1.platform.cuda.cache_context import _DirectReadBanks
+
+        class _FakeTensor:
+            def __init__(self, size: int) -> None:
+                self._size = size
+
+            def numel(self) -> int:
+                return self._size
+
+        class _FakeTemp:
+            max_batch_size = 1
+
+            def __init__(self, sizes: list[int]) -> None:
+                self._sizes = sizes
+
+            def get_temp_object_group_buffer(self, batch_idx: int, gid: int):
+                return _FakeTensor(self._sizes[gid])
+
+        sizes = [29_747_200, 4_096]
+        banks = _DirectReadBanks(
+            _FakeTemp(sizes), len(sizes), torch.device("cpu")
+        )
+        ranges = banks.group_ranges()
+        aligned0 = (sizes[0] + 4095) & ~4095
+        assert ranges == [(0, aligned0), (aligned0, 4096)]
+        assert banks.slot_size == aligned0 + 4096
 
 
 class TestDirectBankAdoption:
@@ -448,7 +538,7 @@ class TestDirectTimeout:
             adp._direct_read_active = True
             adp._hyfile = fake  # type: ignore[assignment]
             adp._direct_banks[0x1000] = 4096
-            monkeypatch.setattr(xds_mod, "_DIRECT_READ_TIMEOUT_S", 0.05)
+            monkeypatch.setattr(adp, "_direct_read_timeout_s", 0.05)
             key = _key()
             with pytest.raises(RuntimeError):
                 adp.direct_read([(key, 0x1000, 0, 4096)])
@@ -547,6 +637,7 @@ class TestDirectRanges:
             adp._hyfile = fake  # type: ignore[assignment]
             token = adp.register_direct_bank(base, 24576, ranges)
             assert fake.registered == [(base, 8192), (base + 8192, 16384)]
+            assert adp._unaligned_read_ok
 
             # direct read into the second range: base=range base, offset 0
             assert adp.direct_read([(_key(), base, 8192, 4096)]) == 4096
@@ -627,7 +718,7 @@ class TestDirectRanges:
             adp._driver_ready = True
             adp._hyfile = fake  # type: ignore[assignment]
             adp.register_direct_bank(base, 16384, [(0, 8192), (8192, 8192)])
-            fake.reads.clear()  # drop the startup probe read
+            fake.reads.clear()  # drop the registration probe read
             # request a range that crosses the two registrations
             assert adp.direct_read([(_key(), base, 4096, 8192)]) == 0
             assert adp._direct_failures == 1

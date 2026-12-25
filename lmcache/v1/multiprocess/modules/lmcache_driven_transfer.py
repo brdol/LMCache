@@ -21,6 +21,7 @@ from lmcache.utils import (
     _lmcache_nvtx_annotate,
 )
 from lmcache.v1.distributed.api import (
+    DIRECT_PLAN_SESSION_KEY,
     MemoryLayoutDesc,
     ObjectKey,
 )
@@ -797,10 +798,15 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
 
     Args:
         ctx: The shared engine context.
+        direct_read: Whether this transfer module may allocate direct-read
+            banks. Callers opt in explicitly; the default is disabled.
     """
 
-    def __init__(self, ctx: MPCacheServerContext) -> None:
+    def __init__(
+        self, ctx: MPCacheServerContext, direct_read: bool = False
+    ) -> None:
         self._ctx = ctx
+        self._direct_read = direct_read
         self._cache_contexts: dict[int, ContextEntry] = {}
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
         # off the MQ main loop, so register/unregister/store/retrieve and
@@ -1089,15 +1095,16 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             separate_object_groups=self._ctx.separate_object_groups,
             full_sw_kv=self._ctx.full_sw_kv,
         )
-        try:
-            cache_context.enable_direct_read(self._ctx.storage_manager)
-        except Exception:
-            logger.warning(
-                "Failed to enable direct read for GPU ID %d; "
-                "continuing with host transfer",
-                instance_id,
-                exc_info=True,
-            )
+        if self._direct_read:
+            try:
+                cache_context.enable_direct_read(self._ctx.storage_manager)
+            except Exception:
+                logger.warning(
+                    "Failed to enable direct read for GPU ID %d; "
+                    "continuing with host transfer",
+                    instance_id,
+                    exc_info=True,
+                )
         raw_kv_rank = (
             layout_hints.get("kv_rank") if isinstance(layout_hints, dict) else None
         )
@@ -1598,7 +1605,9 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
 
             session = self._ctx.session_manager.get(key.request_id)
             direct_plan = (
-                session.extras.get("xds_direct_plan") if session is not None else None
+                session.extras.get(DIRECT_PLAN_SESSION_KEY)
+                if session is not None
+                else None
             )
             direct_active = bool(
                 direct_plan and cache_context.direct_read_active

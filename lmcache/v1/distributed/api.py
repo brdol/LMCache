@@ -537,6 +537,10 @@ class DirectReadPlan:
         return bool(self.by_adapter)
 
 
+DIRECT_PLAN_SESSION_KEY = "xds_direct_plan"
+"""Session extras key holding the direct-read plan for a request."""
+
+
 @dataclass(frozen=True)
 class PrefetchCompletion:
     """Final result of a prefetch request: retained bitmap plus direct plan."""

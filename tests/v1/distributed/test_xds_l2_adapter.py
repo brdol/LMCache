@@ -8,6 +8,7 @@ mount and is exercised by the integration tests on the target host.
 
 # Standard
 from pathlib import Path
+import logging
 import os
 import threading
 import time
@@ -235,6 +236,41 @@ class TestLookupLoadDelete:
             assert listener.deleted == [key]
             assert adp.get_usage().total_bytes_used == 0
             assert not adp._key_to_path(key).exists()
+        finally:
+            adp.close()
+
+    def test_delete_timeout_uses_futures_timeout(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A futures timeout must not be logged as a generic delete failure."""
+
+        class _FutureTimeout(Exception):
+            pass
+
+        class _FakeFuture:
+            def result(self, timeout: float | None = None) -> None:
+                raise _FutureTimeout()
+
+        def _fake_run_coroutine_threadsafe(coro, loop):
+            coro.close()
+            return _FakeFuture()
+
+        adp = _adapter(tmp_path)
+        monkeypatch.setattr(xds_mod, "FuturesTimeoutError", _FutureTimeout)
+        monkeypatch.setattr(
+            xds_mod.asyncio,
+            "run_coroutine_threadsafe",
+            _fake_run_coroutine_threadsafe,
+        )
+        try:
+            with caplog.at_level(logging.WARNING, logger=xds_mod.logger.name):
+                adp.delete([_key()])
+            messages = [record.getMessage() for record in caplog.records]
+            assert any("timed out" in message for message in messages)
+            assert not any("delete failed" in message for message in messages)
         finally:
             adp.close()
 

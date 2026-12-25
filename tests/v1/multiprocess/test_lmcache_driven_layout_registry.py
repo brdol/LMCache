@@ -31,6 +31,11 @@ class _FakeGPUContext:
     device: torch.device = torch.device("cpu")
     num_layers: int = 2
     kv_layer_groups_manager: _FakeKVLayerGroupsManager = _FakeKVLayerGroupsManager()
+    direct_read_active: bool = False
+
+    def enable_direct_read(self, storage_manager: object) -> bool:
+        """The fake never owns direct banks."""
+        return False
 
     def close(self) -> None:
         """No-op teardown (real GPUCacheContext.close deregisters its GDS buffer)."""

@@ -408,7 +408,7 @@ class L2AdapterInterface(ABC):
         base_ptr: int,
         size: int,
         ranges: Optional[Sequence[tuple[int, int]]] = None,
-    ) -> object:
+    ) -> Optional[object]:
         """Probe a bank already registered by another direct adapter.
 
         Buffer registration is process-global; this only validates this

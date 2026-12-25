@@ -172,13 +172,15 @@ def _build_modules(
     # Build the transfer and blend modules first so the ManagementModule can
     # be constructed with them as liveness targets / reap listeners. They are
     # the InstanceLivenessTargets the reaper scans.
+    # Direct read is opt-in for the standard engine; blend has no consumer.
+    direct_read = mp_config.engine_type == "default"
     transfer_modules: list[EngineModule] = []
     if mp_config.supported_transfer_mode == "lmcache_driven":
-        transfer_modules.append(LMCacheDrivenTransferModule(ctx))
+        transfer_modules.append(LMCacheDrivenTransferModule(ctx, direct_read))
     elif mp_config.supported_transfer_mode == "engine_driven":
         transfer_modules.append(EngineDrivenTransferModule(ctx))
     elif mp_config.supported_transfer_mode == "auto":
-        transfer_modules.append(LMCacheDrivenTransferModule(ctx))
+        transfer_modules.append(LMCacheDrivenTransferModule(ctx, direct_read))
         transfer_modules.append(EngineDrivenTransferModule(ctx))
     else:
         raise ValueError(

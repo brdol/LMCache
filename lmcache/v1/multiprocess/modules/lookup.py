@@ -11,6 +11,7 @@ import time
 from lmcache.logging import init_logger
 from lmcache.v1.distributed.api import (
     DEFAULT_ATTN_WINDOW_DESC,
+    DIRECT_PLAN_SESSION_KEY,
     AttnWindowDesc,
     ObjectKey,
     PrefetchHandle,
@@ -377,7 +378,7 @@ class LookupModule:
         # Publish before returning: the lookup response is the happens-before
         # edge the retrieve handler relies on to see the same plan.
         session = self._ctx.session_manager.get_or_create(job.request_id)
-        session.extras["xds_direct_plan"] = direct_plan
+        session.extras[DIRECT_PLAN_SESSION_KEY] = direct_plan
 
         stride = job.attn_desc.num_object_groups * job.world_size
         num_chunks = job.handle.total_requested_keys // stride
@@ -508,7 +509,7 @@ class LookupModule:
         ).prefetch_locked_gids
         obj_keys = resolve_prefetched_obj_keys(self._ctx, key, hit_chunks, locked_gids)
         session = self._ctx.session_manager.get_or_create(key.request_id)
-        direct_plan = session.extras.get("xds_direct_plan")
+        direct_plan = session.extras.get(DIRECT_PLAN_SESSION_KEY)
         if direct_plan:
             obj_keys = [k for k in obj_keys if not direct_plan.contains(k)]
 
@@ -550,7 +551,7 @@ class LookupModule:
 
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
         obj_keys = self._chunk_major_object_keys(session.lookup_ipc_key, chunk_hashes)
-        direct_plan = session.extras.get("xds_direct_plan")
+        direct_plan = session.extras.get(DIRECT_PLAN_SESSION_KEY)
         if direct_plan:
             obj_keys = [k for k in obj_keys if not direct_plan.contains(k)]
         # unified touch of all keys, which include retrieved and stored keys

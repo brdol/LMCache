@@ -17,7 +17,7 @@ from concurrent.futures import (
     as_completed,
 )
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence
 import asyncio
 import ctypes
 import os
@@ -208,6 +208,7 @@ class XDSL2AdapterConfig(L2AdapterConfigBase):
 
     @classmethod
     def help(cls) -> str:
+        """Return the configuration field help text."""
         return (
             "XDS/ParaStor L2 adapter config fields:\n"
             "- base_path (str, required): mounted KV cache directory\n"
@@ -270,7 +271,7 @@ class XDSL2Adapter(FSL2Adapter):
 
     _DELETE_CONCURRENCY = 64
 
-    def __init__(self, config: XDSL2AdapterConfig):
+    def __init__(self, config: XDSL2AdapterConfig) -> None:
         """Initialize the XDS adapter.
 
         Args:
@@ -726,7 +727,7 @@ class XDSL2Adapter(FSL2Adapter):
             return
         try:
             fut.result(timeout=30.0)
-        except TimeoutError:
+        except FuturesTimeoutError:
             logger.warning("XDS delete timed out; coroutine continues")
         except Exception:
             logger.exception("XDS delete failed")
@@ -764,7 +765,7 @@ class XDSL2Adapter(FSL2Adapter):
             )
             self._scan_thread.start()
 
-    def _walk_entries(self):
+    def _walk_entries(self) -> Iterator[tuple[Path, str]]:
         """Yield ``(path, filename)`` for every file below the base path."""
         for root, _dirs, files in os.walk(self._base_path):
             for name in files:

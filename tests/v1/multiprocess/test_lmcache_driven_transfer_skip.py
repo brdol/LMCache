@@ -114,6 +114,8 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     cache_context.kv_layer_groups_manager = kvlgm
     cache_context.calculate_num_blocks.return_value = 1  # 1 block per chunk
     cache_context.max_batch_size = 8
+    cache_context.direct_read_active = False
+    cache_context.direct_bank_count = 0
 
     event_backend = MagicMock()
     entry = SimpleNamespace(

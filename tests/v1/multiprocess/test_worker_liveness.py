@@ -39,6 +39,7 @@ def _bare_gpu_module() -> LMCacheDrivenTransferModule:
     """
     module = LMCacheDrivenTransferModule.__new__(LMCacheDrivenTransferModule)
     module._ctx = MagicMock(name="ctx")
+    module._direct_read = False
     module._cache_contexts = {}
     module._lock = threading.Lock()
     return module
@@ -127,10 +128,14 @@ def test_gpu_reap_two_tier_windows() -> None:
     until the larger registration grace."""
     module = _bare_gpu_module()
     old = time.monotonic() - 1000.0
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, old, True)
-    module._cache_contexts[2] = ContextEntry(MagicMock(), "m", 1, old, False)
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, last_seen=old, has_liveness_signal=True
+    )
+    module._cache_contexts[2] = ContextEntry(
+        MagicMock(), "m", 1, last_seen=old, has_liveness_signal=False
+    )
     module._cache_contexts[3] = ContextEntry(
-        MagicMock(), "m", 1, time.monotonic(), True
+        MagicMock(), "m", 1, last_seen=time.monotonic(), has_liveness_signal=True
     )
 
     reaped = module.reap_stale_instances(120.0, 3600.0)
